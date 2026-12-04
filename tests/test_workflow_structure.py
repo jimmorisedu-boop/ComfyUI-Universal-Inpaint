@@ -7,6 +7,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MASK_WORKFLOW = ROOT / "workflows" / "Universal_Video_Mask_Editor.json"
+PRODUCTION_WORKFLOWS = [
+    ROOT / "workflows" / "MiniMax_Clean_Plate_Quality.json",
+    ROOT / "workflows" / "H3_Text_Inpaint_Quality.json",
+    ROOT / "workflows" / "H3_Universal_Inpaint_Quality.json",
+    ROOT / "workflows" / "H3_Anchored_Inpaint_Quality.json",
+    ROOT / "workflows" / "H3_Two_Stage_Inpaint_Quality.json",
+]
+EXPECTED_WORKFLOWS = {MASK_WORKFLOW, *PRODUCTION_WORKFLOWS}
 
 
 def load(path: Path) -> dict:
@@ -57,8 +65,8 @@ def assert_groups_fit(workflow: dict, membership: dict[int, list[int]]) -> None:
 
 
 def test_mask_workflow_wiring_and_no_model_or_h3_references():
-    workflows = list(ROOT.joinpath("workflows").glob("*.json"))
-    assert workflows == [MASK_WORKFLOW]
+    workflows = set(ROOT.joinpath("workflows").glob("*.json"))
+    assert workflows == EXPECTED_WORKFLOWS
 
     workflow = load(MASK_WORKFLOW)
     nodes = by_type(workflow)
@@ -102,3 +110,36 @@ def test_package_manifests_contain_only_mask_editor_and_sam3():
     assert [item["id"] for item in models["models"]] == ["sam3-native"]
     assert "h3" not in json.dumps(deps, ensure_ascii=False).lower()
     assert "h3" not in json.dumps(models, ensure_ascii=False).lower()
+
+
+def test_production_inpaint_workflows_structure_and_portability():
+    for wf_path in PRODUCTION_WORKFLOWS:
+        assert wf_path.is_file(), f"missing workflow {wf_path.name}"
+        workflow = load(wf_path)
+        serialised = json.dumps(workflow, ensure_ascii=False)
+        assert "REPLACE_WITH_INPUT_VIDEO.mp4" in serialised, wf_path.name
+        assert "F:\\" not in serialised and "F:/" not in serialised, wf_path.name
+        assert "C:\\" not in serialised and "C:/" not in serialised, wf_path.name
+        assert "Users\\" not in serialised and "/Users/" not in serialised, wf_path.name
+
+        node_ids = {node["id"] for node in workflow["nodes"]}
+        for link in workflow["links"]:
+            assert link[1] in node_ids and link[3] in node_ids, f"dangling link {link} in {wf_path.name}"
+        targets = Counter((link[3], link[4]) for link in workflow["links"])
+        assert all(count == 1 for count in targets.values()), f"duplicate target slot in {wf_path.name}"
+
+        nodes = by_type(workflow)
+        assert {"LoadVideo", "GetVideoComponents", "THSUniversalMaskEditor", "THSUniversalMaskRestoreCrop", "VHS_VideoCombine"} <= set(nodes), wf_path.name
+        if "LoadImage" in nodes:
+            assert "REPLACE_WITH_REFERENCE_IMAGE.png" in serialised, wf_path.name
+        restore_widgets = nodes["THSUniversalMaskRestoreCrop"].get("widgets_values", [])
+        assert "harmonic_seam" in restore_widgets and "multiband" in restore_widgets, wf_path.name
+
+    anchored = by_type(load(ROOT / "workflows" / "H3_Anchored_Inpaint_Quality.json"))
+    assert "THSUniversalAnchorAlignComposite" in anchored
+
+    clean_plate = by_type(load(ROOT / "workflows" / "MiniMax_Clean_Plate_Quality.json"))
+    assert "MinimaxVideoRemover" in clean_plate
+
+    two_stage = by_type(load(ROOT / "workflows" / "H3_Two_Stage_Inpaint_Quality.json"))
+    assert "MinimaxVideoRemover" in two_stage and "MiniMaxH3ReferenceToVideo" in two_stage

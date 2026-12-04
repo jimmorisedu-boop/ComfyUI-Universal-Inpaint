@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "comfyui-universal-inpaint"
-version = "0.2.0"
-description = "ComfyUI interactive video object selection and mask tracking editor node (SAM3, Optical Flow, Keyframes, Static)"
+version = "0.3.0"
+description = "ComfyUI interactive video mask editor (SAM3, Optical Flow, Bezier Pen) and 5 production MiniMax H3 / Remover video inpainting workflows with harmonic multiband compositing"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "GPL-3.0-only" }
 authors = [{ name = "jimmorisedu-boop" }]
 maintainers = [{ name = "jimmorisedu-boop" }]
-keywords = ["comfyui", "video", "mask", "mask-editor", "segmentation", "sam3", "optical-flow"]
+keywords = ["comfyui", "video", "inpaint", "mask", "mask-editor", "segmentation", "sam3", "optical-flow", "minimax-h3"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
@@ -35,6 +35,7 @@ Issues = "https://github.com/jimmorisedu-boop/ComfyUI-Universal-Inpaint/issues"
 include-package-data = true
 py-modules = [
   "__init__",
+  "inpaint_padding",
   "mask_core",
   "mask_nodes",
   "mask_progress",

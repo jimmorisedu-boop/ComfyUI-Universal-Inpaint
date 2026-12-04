@@ -502,7 +502,8 @@ def plan_crop_window(
 
 
 _RESIZE_METHODS = ("lanczos", "bicubic", "bilinear", "area", "nearest")
-_COLOR_MATCH_MODES = ("none", "mean_std")
+_COLOR_MATCH_MODES = ("none", "mean_std", "lab_ring", "harmonic_seam")
+_BLEND_MODES = ("alpha", "multiband")
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -593,14 +594,15 @@ def parse_crop_info(
     }
 
 
-def _resize_hw(array: np.ndarray, target_h: int, target_w: int, method: str = "lanczos") -> np.ndarray:
+def _resize_hw_raw(array: np.ndarray, target_h: int, target_w: int, method: str = "lanczos") -> np.ndarray:
+    """Resize a 2D or HxWxC float32 array without clipping value ranges."""
     method_key = str(method or "lanczos").strip().lower()
     if method_key not in _RESIZE_METHODS:
         raise MaskDataError(f"Unsupported resize_method: {method!r}")
 
     src = np.asarray(array, dtype=np.float32)
     if src.shape[0] == target_h and src.shape[1] == target_w:
-        return np.clip(src, 0.0, 1.0).astype(np.float32, copy=False)
+        return src
 
     if cv2 is not None:
         interp_map = {
@@ -615,7 +617,7 @@ def _resize_hw(array: np.ndarray, target_h: int, target_w: int, method: str = "l
             resized = cv2.resize(src[:, :, 0], (target_w, target_h), interpolation=interp)[:, :, None]
         else:
             resized = cv2.resize(src, (target_w, target_h), interpolation=interp)
-        return np.clip(np.asarray(resized, dtype=np.float32), 0.0, 1.0)
+        return np.asarray(resized, dtype=np.float32)
 
     from PIL import Image
 
@@ -629,8 +631,7 @@ def _resize_hw(array: np.ndarray, target_h: int, target_w: int, method: str = "l
     resample = resample_map[method_key]
     if src.ndim == 2:
         pil_img = Image.fromarray(src, mode="F")
-        out = np.asarray(pil_img.resize((target_w, target_h), resample=resample), dtype=np.float32)
-        return np.clip(out, 0.0, 1.0)
+        return np.asarray(pil_img.resize((target_w, target_h), resample=resample), dtype=np.float32)
 
     channels = [
         np.asarray(
@@ -639,7 +640,11 @@ def _resize_hw(array: np.ndarray, target_h: int, target_w: int, method: str = "l
         )
         for ch in range(src.shape[2])
     ]
-    return np.clip(np.stack(channels, axis=-1), 0.0, 1.0)
+    return np.stack(channels, axis=-1)
+
+
+def _resize_hw(array: np.ndarray, target_h: int, target_w: int, method: str = "lanczos") -> np.ndarray:
+    return np.clip(_resize_hw_raw(array, target_h, target_w, method=method), 0.0, 1.0).astype(np.float32, copy=False)
 
 
 def _window_edge_mask(
@@ -684,6 +689,562 @@ def _finite_float_array(array: np.ndarray) -> np.ndarray:
     return arr
 
 
+def _smoothstep(value: np.ndarray) -> np.ndarray:
+    clipped = np.clip(value, 0.0, 1.0)
+    return (clipped * clipped * (3.0 - 2.0 * clipped)).astype(np.float32, copy=False)
+
+
+def _gaussian_blur(array: np.ndarray, sigma: float) -> np.ndarray:
+    arr = np.asarray(array, dtype=np.float32)
+    if sigma <= 0.0:
+        return arr.copy()
+    if cv2 is not None:
+        return cv2.GaussianBlur(arr, (0, 0), float(sigma), borderType=cv2.BORDER_REFLECT_101).astype(np.float32, copy=False)
+    radius = max(1, int(math.ceil(3.0 * float(sigma))))
+    xs = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (xs / float(sigma)) ** 2)
+    kernel /= kernel.sum()
+    if arr.ndim == 2:
+        padded_x = np.pad(arr, ((0, 0), (radius, radius)), mode="edge")
+        blur_x = sum(kernel[k] * padded_x[:, k : k + arr.shape[1]] for k in range(len(kernel)))
+        padded_y = np.pad(blur_x, ((radius, radius), (0, 0)), mode="edge")
+        blur_y = sum(kernel[k] * padded_y[k : k + arr.shape[0], :] for k in range(len(kernel)))
+        return blur_y.astype(np.float32, copy=False)
+    padded_x = np.pad(arr, ((0, 0), (radius, radius), (0, 0)), mode="edge")
+    blur_x = sum(kernel[k] * padded_x[:, k : k + arr.shape[1], :] for k in range(len(kernel)))
+    padded_y = np.pad(blur_x, ((radius, radius), (0, 0), (0, 0)), mode="edge")
+    blur_y = sum(kernel[k] * padded_y[k : k + arr.shape[0], :, :] for k in range(len(kernel)))
+    return blur_y.astype(np.float32, copy=False)
+
+
+def _sobel_grad_mag(gray: np.ndarray) -> np.ndarray:
+    arr = np.asarray(gray, dtype=np.float32)
+    if cv2 is not None:
+        gx = cv2.Sobel(arr, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(arr, cv2.CV_32F, 0, 1, ksize=3)
+        return np.hypot(gx, gy).astype(np.float32, copy=False)
+    p = np.pad(arr, 1, mode="edge")
+    gx = (p[1:-1, 2:] - p[1:-1, :-2]) * 0.5
+    gy = (p[2:, 1:-1] - p[:-2, 1:-1]) * 0.5
+    return np.hypot(gx, gy).astype(np.float32, copy=False)
+
+
+def _immerkaer_noise_map(plane: np.ndarray) -> np.ndarray:
+    """Zero-mean 3x3 orthonormal Laplacian estimator that rejects smooth textures."""
+    arr = np.asarray(plane, dtype=np.float32)
+    p = np.pad(arr, 1, mode="edge")
+    resp = (
+        p[:-2, :-2] - 2.0 * p[:-2, 1:-1] + p[:-2, 2:]
+        - 2.0 * p[1:-1, :-2] + 4.0 * p[1:-1, 1:-1] - 2.0 * p[1:-1, 2:]
+        + p[2:, :-2] - 2.0 * p[2:, 1:-1] + p[2:, 2:]
+    ) / 6.0
+    return resp.astype(np.float32, copy=False)
+
+
+def _distance_outside(active: np.ndarray) -> np.ndarray:
+    mask = np.asarray(active, dtype=bool)
+    if cv2 is not None:
+        return cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32, copy=False)
+    dist = np.where(mask, np.float32(0.0), np.float32(1e6))
+    diag = np.float32(math.sqrt(2.0))
+    for _ in range(32):
+        p = np.pad(dist, 1, mode="edge")
+        cand = np.minimum(
+            np.minimum(p[:-2, 1:-1] + 1.0, p[2:, 1:-1] + 1.0),
+            np.minimum(p[1:-1, :-2] + 1.0, p[1:-1, 2:] + 1.0),
+        )
+        cand_diag = np.minimum(
+            np.minimum(p[:-2, :-2] + diag, p[:-2, 2:] + diag),
+            np.minimum(p[2:, :-2] + diag, p[2:, 2:] + diag),
+        )
+        dist = np.minimum(dist, np.minimum(cand, cand_diag))
+    return dist
+
+
+def _rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    arr = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+    if cv2 is not None:
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32, copy=False)
+    lin = np.where(arr <= 0.04045, arr / 12.92, ((arr + 0.055) / 1.055) ** 2.4)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+    eps = 216.0 / 24389.0
+    kappa = 24389.0 / 27.0
+    fx = np.where(x > eps, np.cbrt(np.maximum(x, 0.0)), (kappa * x + 16.0) / 116.0)
+    fy = np.where(y > eps, np.cbrt(np.maximum(y, 0.0)), (kappa * y + 16.0) / 116.0)
+    fz = np.where(z > eps, np.cbrt(np.maximum(z, 0.0)), (kappa * z + 16.0) / 116.0)
+    l_ch = 116.0 * fy - 16.0
+    a_ch = 500.0 * (fx - fy)
+    b_ch = 200.0 * (fy - fz)
+    return np.stack([l_ch, a_ch, b_ch], axis=-1).astype(np.float32, copy=False)
+
+
+def _lab_to_rgb(lab: np.ndarray) -> np.ndarray:
+    arr = np.asarray(lab, dtype=np.float32)
+    if cv2 is not None:
+        return np.clip(cv2.cvtColor(arr, cv2.COLOR_LAB2RGB), 0.0, 1.0).astype(np.float32, copy=False)
+    l_ch = np.clip(arr[..., 0], 0.0, 100.0)
+    a_ch = np.clip(arr[..., 1], -127.0, 127.0)
+    b_ch = np.clip(arr[..., 2], -127.0, 127.0)
+    fy = (l_ch + 16.0) / 116.0
+    fx = a_ch / 500.0 + fy
+    fz = fy - b_ch / 200.0
+    eps = 216.0 / 24389.0
+    kappa = 24389.0 / 27.0
+    x = np.where(fx ** 3 > eps, fx ** 3, (116.0 * fx - 16.0) / kappa) * 0.95047
+    y = np.where(l_ch > kappa * eps, ((l_ch + 16.0) / 116.0) ** 3, l_ch / kappa)
+    z = np.where(fz ** 3 > eps, fz ** 3, (116.0 * fz - 16.0) / kappa) * 1.08883
+    r_lin = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+    g_lin = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+    b_lin = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+    lin = np.clip(np.stack([r_lin, g_lin, b_lin], axis=-1), 0.0, 1.0)
+    srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * (np.maximum(lin, 0.0) ** (1.0 / 2.4)) - 0.055)
+    return np.clip(srgb, 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def _rgb_to_ycbcr(rgb: np.ndarray) -> np.ndarray:
+    arr = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+    y = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    cb = (arr[..., 2] - y) / 1.8556
+    cr = (arr[..., 0] - y) / 1.5748
+    return np.stack([y, cb, cr], axis=-1).astype(np.float32, copy=False)
+
+
+def _ycbcr_to_rgb(ycbcr: np.ndarray) -> np.ndarray:
+    arr = np.asarray(ycbcr, dtype=np.float32)
+    y, cb, cr = arr[..., 0], arr[..., 1], arr[..., 2]
+    r = y + 1.5748 * cr
+    b = y + 1.8556 * cb
+    g = (y - 0.2126 * r - 0.0722 * b) / 0.7152
+    return np.clip(np.stack([r, g, b], axis=-1), 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def _prepare_mask_input(mask: np.ndarray | None, orig_h: int, orig_w: int, name: str) -> tuple[np.ndarray | None, bool]:
+    if mask is None:
+        return None, False
+    arr = _finite_float_array(mask)
+    if arr.ndim == 2:
+        arr = arr[None, :, :]
+    if arr.ndim != 3:
+        raise MaskDataError(f"{name} must have shape T x H x W or H x W")
+    if arr.shape[0] < 1:
+        raise MaskDataError(f"{name} must be non-empty")
+    arr = np.clip(arr, 0.0, 1.0)
+    return arr, (arr.shape[1] == orig_h and arr.shape[2] == orig_w)
+
+
+def _sample_local_mask(
+    mask_arr: np.ndarray,
+    mask_is_full: bool,
+    orig_t: int,
+    orig_idx: int,
+    step: int,
+    top: int,
+    bottom: int,
+    left: int,
+    right: int,
+    target_h: int,
+    target_w: int,
+) -> np.ndarray:
+    t_mask = mask_arr.shape[0]
+    if t_mask == 1:
+        m_idx = 0
+    elif t_mask == orig_t:
+        m_idx = orig_idx
+    else:
+        m_idx = min(step, t_mask - 1)
+    raw_m = mask_arr[m_idx]
+    if mask_is_full:
+        return np.clip(raw_m[top:bottom, left:right], 0.0, 1.0).astype(np.float32, copy=False)
+    return _resize_hw(raw_m, target_h, target_w, method="bilinear")
+
+
+def _build_outer_ring(
+    local_alpha: np.ndarray,
+    effective_alpha: np.ndarray,
+    local_holdout: np.ndarray | None,
+) -> np.ndarray:
+    active = effective_alpha > 0.002
+    trusted_bg = local_alpha <= 0.002
+    if local_holdout is not None:
+        trusted_bg = trusted_bg & (local_holdout <= 0.05)
+    if not np.any(trusted_bg):
+        return trusted_bg
+    dist_out = _distance_outside(active)
+    ring = trusted_bg & (dist_out >= 2.0) & (dist_out <= 24.0)
+    if int(np.count_nonzero(ring)) < 64:
+        ring = trusted_bg & (dist_out >= 1.0) & (dist_out <= 48.0)
+    if int(np.count_nonzero(ring)) < 16:
+        ring = trusted_bg
+    return ring
+
+
+def _lab_ring_stats(orig_lab: np.ndarray, crop_lab: np.ndarray, ring: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    if int(np.count_nonzero(ring)) < 16:
+        return np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32), False
+    s_vals = orig_lab[ring]
+    g_vals = crop_lab[ring]
+    diff_mag = np.linalg.norm(s_vals - g_vals, axis=-1)
+    med_err = float(np.median(diff_mag))
+    mad_err = max(1.5, float(1.4826 * np.median(np.abs(diff_mag - med_err))))
+    keep = (diff_mag <= med_err + 2.5 * mad_err) & (diff_mag <= 25.0)
+    if int(np.count_nonzero(keep)) >= 16:
+        s_vals = s_vals[keep]
+        g_vals = g_vals[keep]
+    s_med = np.median(s_vals, axis=0)
+    g_med = np.median(g_vals, axis=0)
+    s_mad = np.maximum(1.4826 * np.median(np.abs(s_vals - s_med), axis=0), 1.0)
+    g_mad = np.maximum(1.4826 * np.median(np.abs(g_vals - g_med), axis=0), 1.0)
+    shift = np.clip(s_med - g_med, np.array([-12.0, -9.0, -9.0], dtype=np.float32), np.array([12.0, 9.0, 9.0], dtype=np.float32))
+    scale = np.clip(s_mad / g_mad, 0.80, 1.25).astype(np.float32)
+    return shift.astype(np.float32), scale, True
+
+
+def _apply_lab_ring_stats(crop_lab: np.ndarray, ring: np.ndarray, shift: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    adj = crop_lab.copy()
+    g_center = np.median(crop_lab[ring], axis=0) if int(np.count_nonzero(ring)) >= 16 else np.array([50.0, 0.0, 0.0], dtype=np.float32)
+    adj[..., 0] = np.clip((adj[..., 0] - g_center[0]) * scale[0] + g_center[0] + shift[0], 0.0, 100.0)
+    adj[..., 1] = np.clip((adj[..., 1] - g_center[1]) * scale[1] + g_center[1] + shift[1] * 0.88, -127.0, 127.0)
+    adj[..., 2] = np.clip((adj[..., 2] - g_center[2]) * scale[2] + g_center[2] + shift[2] * 0.88, -127.0, 127.0)
+    return _lab_to_rgb(adj)
+
+
+def _solve_harmonic_residual(
+    orig_lab: np.ndarray,
+    crop_lab: np.ndarray,
+    effective_alpha: np.ndarray,
+    local_holdout: np.ndarray | None = None,
+) -> np.ndarray:
+    """Solve ΔR = 0 inside the edited region from same-pixel outer seam ring residuals (S - G)."""
+    h, w = orig_lab.shape[:2]
+    alpha = np.clip(effective_alpha, 0.0, 1.0).astype(np.float32, copy=False)
+    unmasked = alpha < 0.08
+    if local_holdout is not None:
+        unmasked = unmasked & (np.clip(local_holdout, 0.0, 1.0) <= 0.05)
+
+    active = (alpha >= 0.08).astype(np.float32)
+    if float(active.sum()) < 16.0 or int(np.count_nonzero(unmasked)) < 16:
+        return np.zeros((h, w, 3), dtype=np.float32)
+
+    near = _gaussian_blur(active, 4.5)
+    ring_mask = unmasked & (near > 0.04)
+    if int(np.count_nonzero(ring_mask)) < 16:
+        ring_mask = unmasked & (near > 0.01)
+    if int(np.count_nonzero(ring_mask)) < 16:
+        ring_mask = unmasked
+    if int(np.count_nonzero(ring_mask)) < 16:
+        return np.zeros((h, w, 3), dtype=np.float32)
+
+    # Pointwise same-pixel residual strictly outside the edited object mask so dark/bright
+    # generated objects inside the mask never bias the outer ring via spatial blurring.
+    res = (orig_lab - crop_lab).astype(np.float32)
+    mag = np.linalg.norm(res, axis=-1)
+    valid = ring_mask & (mag < 26.0)
+    if int(np.count_nonzero(valid)) < 16:
+        return np.zeros((h, w, 3), dtype=np.float32)
+
+    non_clipped = (
+        valid
+        & (orig_lab[..., 0] > 4.0)
+        & (orig_lab[..., 0] < 96.0)
+        & (crop_lab[..., 0] > 2.0)
+        & (crop_lab[..., 0] < 98.0)
+    )
+    if int(np.count_nonzero(non_clipped)) >= 16:
+        valid = non_clipped
+
+    prox = np.clip(near * 4.0, 0.25, 1.0).astype(np.float32)
+    gate = np.exp(-0.5 * (mag / 14.0) ** 2).astype(np.float32)
+    w_seam = np.where(valid, prox * gate, 0.0).astype(np.float32)
+    w_sum = float(w_seam.sum())
+    if w_sum <= 1e-4:
+        return np.zeros((h, w, 3), dtype=np.float32)
+
+    r_mean = (res * w_seam[:, :, None]).sum(axis=(0, 1)) / w_sum
+    weighted_res = res * w_seam[:, :, None]
+
+    u: np.ndarray | None = None
+    max_dim = max(h, w)
+    for max_edge, iters in ((24, 60), (48, 40), (96, 30)):
+        scale = min(1.0, float(max_edge) / float(max_dim))
+        gh = max(8, int(round(h * scale)))
+        gw = max(8, int(round(w * scale)))
+        w_g = np.maximum(_resize_hw_raw(w_seam, gh, gw, method="area"), 0.0)
+        num_g = _resize_hw_raw(weighted_res, gh, gw, method="area")
+        nz_w = w_g > 1e-5
+        target = np.zeros((gh, gw, 3), dtype=np.float32)
+        if np.any(nz_w):
+            target[nz_w] = num_g[nz_w] / w_g[nz_w, None]
+            w_ref = max(1e-5, float(np.percentile(w_g[nz_w], 40)))
+            pin = np.clip(w_g / w_ref, 0.0, 1.0).astype(np.float32)[..., None]
+        else:
+            pin = np.zeros((gh, gw, 1), dtype=np.float32)
+
+        if u is None:
+            u = np.broadcast_to(r_mean, (gh, gw, 3)).copy()
+        else:
+            u = _resize_hw_raw(u, gh, gw, method="bilinear")
+        if np.any(nz_w):
+            u[nz_w] = u[nz_w] * (1.0 - pin[nz_w]) + target[nz_w] * pin[nz_w]
+
+        for _ in range(iters):
+            p = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            lap = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+            u = lap * (1.0 - pin) + target * pin
+
+    field = _resize_hw_raw(u, h, w, method="bicubic")
+    field = _gaussian_blur(field, 3.0)
+    field[..., 0] = np.clip(field[..., 0], -13.0, 13.0)
+    field[..., 1] = np.clip(field[..., 1], -9.0, 9.0) * 0.85
+    field[..., 2] = np.clip(field[..., 2], -9.0, 9.0) * 0.85
+    return field
+
+
+def _apply_detail_match(
+    orig_patch: np.ndarray,
+    crop_patch: np.ndarray,
+    ring: np.ndarray,
+    effective_alpha: np.ndarray,
+    detail_match: float,
+) -> np.ndarray:
+    if detail_match <= 0.0 or int(np.count_nonzero(ring)) < 16:
+        return crop_patch
+    core = effective_alpha > 0.70
+    if int(np.count_nonzero(core)) < 16:
+        core = effective_alpha > 0.25
+    if int(np.count_nonzero(core)) < 16:
+        return crop_patch
+
+    orig_ycc = _rgb_to_ycbcr(orig_patch)
+    crop_ycc = _rgb_to_ycbcr(crop_patch)
+    orig_y = orig_ycc[..., 0]
+    crop_y = crop_ycc[..., 0]
+    dog_orig = _gaussian_blur(orig_y, 0.7) - _gaussian_blur(orig_y, 2.0)
+    dog_crop = _gaussian_blur(crop_y, 0.7) - _gaussian_blur(crop_y, 2.0)
+
+    std_src = float(1.4826 * np.median(np.abs(dog_orig[ring])))
+    std_gen = float(1.4826 * np.median(np.abs(dog_crop[core])))
+    if std_src <= std_gen * 1.08 or std_gen <= 0.0015:
+        return crop_patch
+
+    gain = float(detail_match) * float(np.clip((std_src / std_gen) - 1.0, 0.0, 0.75))
+    boost = gain * np.clip(dog_crop, -0.045, 0.045)
+    crop_ycc = crop_ycc.copy()
+    crop_ycc[..., 0] = np.clip(crop_y + boost, 0.0, 1.0)
+    return _ycbcr_to_rgb(crop_ycc)
+
+
+def _apply_grain_match(
+    orig_patch: np.ndarray,
+    crop_patch: np.ndarray,
+    ring: np.ndarray,
+    effective_alpha: np.ndarray,
+    grain_match: float,
+    frame_idx: int,
+) -> np.ndarray:
+    if grain_match <= 0.0 or int(np.count_nonzero(ring)) < 32:
+        return crop_patch
+    core = effective_alpha > 0.65
+    if int(np.count_nonzero(core)) < 24:
+        core = effective_alpha > 0.25
+    if int(np.count_nonzero(core)) < 16:
+        return crop_patch
+
+    orig_ycc = _rgb_to_ycbcr(orig_patch)
+    crop_ycc = _rgb_to_ycbcr(crop_patch)
+    orig_y, crop_y = orig_ycc[..., 0], crop_ycc[..., 0]
+
+    grad_s = _gaussian_blur(_sobel_grad_mag(orig_y), 1.5)
+    grad_c = _gaussian_blur(_sobel_grad_mag(crop_y), 1.5)
+    thresh_s = float(np.percentile(grad_s[ring], 15))
+    smooth_ring = ring & (grad_s <= max(thresh_s, 1e-4))
+    if int(np.count_nonzero(smooth_ring)) < 48:
+        thresh_s2 = float(np.percentile(grad_s[ring], 25))
+        smooth_ring = ring & (grad_s <= max(thresh_s2, 1e-4))
+    if int(np.count_nonzero(smooth_ring)) < 24:
+        smooth_ring = ring
+
+    thresh_c = float(np.percentile(grad_c[core], 15))
+    smooth_core = core & (grad_c <= max(thresh_c, 1e-4))
+    if int(np.count_nonzero(smooth_core)) < 32:
+        thresh_c2 = float(np.percentile(grad_c[core], 25))
+        smooth_core = core & (grad_c <= max(thresh_c2, 1e-4))
+    if int(np.count_nonzero(smooth_core)) < 16:
+        smooth_core = core
+
+    s_imm_map = _immerkaer_noise_map(orig_y)
+    c_imm_map = _immerkaer_noise_map(crop_y)
+    s_g1, s_g2 = _gaussian_blur(orig_y, 0.85), _gaussian_blur(orig_y, 2.2)
+    c_g1, c_g2 = _gaussian_blur(crop_y, 0.85), _gaussian_blur(crop_y, 2.2)
+    s_hp2, c_hp2 = s_g1 - s_g2, c_g1 - c_g2
+
+    s_cb_hp = orig_ycc[..., 1] - _gaussian_blur(orig_ycc[..., 1], 1.8)
+    s_cr_hp = orig_ycc[..., 2] - _gaussian_blur(orig_ycc[..., 2], 1.8)
+    c_cb_hp = crop_ycc[..., 1] - _gaussian_blur(crop_ycc[..., 1], 1.8)
+    c_cr_hp = crop_ycc[..., 2] - _gaussian_blur(crop_ycc[..., 2], 1.8)
+
+    def _mad(arr: np.ndarray, m: np.ndarray) -> float:
+        return float(1.4826 * np.median(np.abs(arr[m])))
+
+    s_imm, c_imm = _mad(s_imm_map, smooth_ring), _mad(c_imm_map, smooth_core)
+    if s_imm < 0.0007:
+        return crop_patch
+
+    add_imm = min(0.025, math.sqrt(max(0.0, s_imm * s_imm - c_imm * c_imm)))
+    s_med = min(_mad(s_hp2, smooth_ring), 1.35 * s_imm)
+    c_med = min(_mad(c_hp2, smooth_core), 1.35 * c_imm)
+    s_cb = min(_mad(s_cb_hp, smooth_ring), 0.85 * s_imm)
+    c_cb = min(_mad(c_cb_hp, smooth_core), 0.85 * c_imm)
+    s_cr = min(_mad(s_cr_hp, smooth_ring), 0.85 * s_imm)
+    c_cr = min(_mad(c_cr_hp, smooth_core), 0.85 * c_imm)
+
+    add_fine = add_imm if add_imm >= 0.0005 else 0.0
+    add_med = min(0.012, 0.55 * add_imm, math.sqrt(max(0.0, s_med * s_med - c_med * c_med))) if add_imm >= 0.0006 and s_med >= 0.0010 else 0.0
+    add_cb = min(0.0045, 0.45 * add_imm, math.sqrt(max(0.0, s_cb * s_cb - c_cb * c_cb))) if s_cb >= 0.0008 else 0.0
+    add_cr = min(0.0045, 0.45 * add_imm, math.sqrt(max(0.0, s_cr * s_cr - c_cr * c_cr))) if s_cr >= 0.0008 else 0.0
+
+    if max(add_fine, add_med, add_cb, add_cr) <= 0.0005:
+        return crop_patch
+
+    h, w = crop_y.shape
+    rng = np.random.default_rng(104729 + int(frame_idx) * 7919)
+    y_noise = np.zeros((h, w), dtype=np.float32)
+
+    if add_fine > 0.0005:
+        z1 = rng.normal(0.0, 1.0, size=(h, w)).astype(np.float32)
+        n1 = _gaussian_blur(z1, 0.35)
+        n1_imm = _immerkaer_noise_map(n1)
+        norm1 = max(1e-5, float(1.4826 * np.median(np.abs(n1_imm))))
+        y_noise = y_noise + (add_fine / norm1) * n1
+
+    if add_med > 0.0006:
+        # Subtract medium-band energy already introduced by fine noise so bands don't stack.
+        fine_med_var = float((1.4826 * np.median(np.abs(_gaussian_blur(y_noise, 0.85) - _gaussian_blur(y_noise, 2.2)))) ** 2)
+        rem_med = math.sqrt(max(0.0, add_med * add_med - fine_med_var))
+        if rem_med > 0.0005:
+            z2 = rng.normal(0.0, 1.0, size=(h, w)).astype(np.float32)
+            n2 = _gaussian_blur(z2, 0.85) - _gaussian_blur(z2, 2.2)
+            n2_hp = _gaussian_blur(n2, 0.85) - _gaussian_blur(n2, 2.2)
+            norm2 = max(1e-5, float(1.4826 * np.median(np.abs(n2_hp))))
+            y_noise = y_noise + (rem_med / norm2) * n2
+
+    if add_imm > 0.0 and np.any(y_noise != 0.0):
+        y_imm = float(1.4826 * np.median(np.abs(_immerkaer_noise_map(y_noise))))
+        if y_imm > add_imm * 1.05:
+            y_noise = y_noise * float(add_imm * 1.05 / y_imm)
+
+    def _chroma_noise(amp: float) -> np.ndarray:
+        if amp <= 0.0005:
+            return np.zeros((h, w), dtype=np.float32)
+        zc = rng.normal(0.0, 1.0, size=(h, w)).astype(np.float32)
+        nc = _gaussian_blur(zc, 1.5) - _gaussian_blur(zc, 3.5)
+        nc_hp = nc - _gaussian_blur(nc, 1.8)
+        norm_c = max(1e-5, float(1.4826 * np.median(np.abs(nc_hp))))
+        return ((amp / norm_c) * nc).astype(np.float32, copy=False)
+
+    cb_noise = _chroma_noise(add_cb)
+    cr_noise = _chroma_noise(add_cr)
+
+    lum_y = _smoothstep((crop_y - 0.02) / 0.06) * _smoothstep((1.0 - crop_y) / 0.07)
+    lum_c = _smoothstep((crop_y - 0.10) / 0.16) * _smoothstep((1.0 - crop_y) / 0.08)
+    gm = float(grain_match)
+    out_ycc = crop_ycc.copy()
+    out_ycc[..., 0] = np.clip(crop_y + (gm * lum_y) * y_noise, 0.0, 1.0)
+    out_ycc[..., 1] = np.clip(crop_ycc[..., 1] + (gm * lum_c) * cb_noise, -0.5, 0.5)
+    out_ycc[..., 2] = np.clip(crop_ycc[..., 2] + (gm * lum_c) * cr_noise, -0.5, 0.5)
+    return _ycbcr_to_rgb(out_ycc)
+
+
+def _laplacian_pyramid(img: np.ndarray, levels: int = 4) -> list[np.ndarray]:
+    pyr = []
+    cur = img.astype(np.float32)
+    for _ in range(levels - 1):
+        down = cv2.pyrDown(cur)
+        up = cv2.pyrUp(down, dstsize=(cur.shape[1], cur.shape[0]))
+        pyr.append(cur - up)
+        cur = down
+    pyr.append(cur)
+    return pyr
+
+
+def _reconstruct_pyramid(pyr: list[np.ndarray]) -> np.ndarray:
+    cur = pyr[-1]
+    for level in reversed(pyr[:-1]):
+        cur = cv2.pyrUp(cur, dstsize=(level.shape[1], level.shape[0])) + level
+    return cur
+
+
+def _blend_multiband_patch(
+    orig_patch: np.ndarray,
+    crop_patch: np.ndarray,
+    effective_alpha: np.ndarray,
+) -> np.ndarray:
+    """Zero-outside 4-level Laplacian pyramid composite with frequency-separated edge masks."""
+    nz = effective_alpha > 0.0
+    if not np.any(nz):
+        return orig_patch.copy()
+
+    soft_band = (effective_alpha > 0.02) & (effective_alpha < 0.98)
+    if cv2 is None or not np.any(soft_band):
+        a3 = effective_alpha[:, :, None]
+        blended = crop_patch * a3 + orig_patch * (1.0 - a3)
+        return np.where(nz[:, :, None], blended, orig_patch).astype(np.float32, copy=False)
+
+    h, w = effective_alpha.shape
+    if h < 32 or w < 32:
+        a3 = effective_alpha[:, :, None]
+        blended = crop_patch * a3 + orig_patch * (1.0 - a3)
+        return np.where(nz[:, :, None], blended, orig_patch).astype(np.float32, copy=False)
+
+    ys, xs = np.where(nz)
+    y0 = max(0, (int(ys.min()) - 32) // 8 * 8)
+    x0 = max(0, (int(xs.min()) - 32) // 8 * 8)
+    y1 = min(h, ((int(ys.max()) + 33 + 7) // 8) * 8)
+    x1 = min(w, ((int(xs.max()) + 33 + 7) // 8) * 8)
+    if y1 - y0 < 32:
+        y0 = max(0, min(h - 32, y0))
+        y1 = min(h, y0 + 32)
+    if x1 - x0 < 32:
+        x0 = max(0, min(w - 32, x0))
+        x1 = min(w, x0 + 32)
+
+    roi = np.s_[y0:y1, x0:x1]
+    rh, rw = y1 - y0, x1 - x0
+    pad_b = (-rh) % 8
+    pad_r = (-rw) % 8
+    s_roi = orig_patch[roi]
+    g_roi = crop_patch[roi]
+    al_roi = effective_alpha[roi]
+    ah_roi = _smoothstep((al_roi - 0.15) / 0.70)
+
+    if pad_b or pad_r:
+        s_roi = cv2.copyMakeBorder(s_roi, 0, pad_b, 0, pad_r, cv2.BORDER_REFLECT_101)
+        g_roi = cv2.copyMakeBorder(g_roi, 0, pad_b, 0, pad_r, cv2.BORDER_REFLECT_101)
+        al_roi = cv2.copyMakeBorder(al_roi, 0, pad_b, 0, pad_r, cv2.BORDER_CONSTANT, value=0.0)
+        ah_roi = cv2.copyMakeBorder(ah_roi, 0, pad_b, 0, pad_r, cv2.BORDER_CONSTANT, value=0.0)
+
+    pyr_s = _laplacian_pyramid(s_roi, levels=4)
+    pyr_g = _laplacian_pyramid(g_roi, levels=4)
+    weights = (0.0, 0.40, 0.80, 1.0)
+    blended_pyr = []
+    for lvl, w_mix in enumerate(weights):
+        alpha_lvl = ah_roi * (1.0 - w_mix) + al_roi * w_mix
+        if lvl > 0:
+            alpha_lvl = cv2.resize(alpha_lvl, (pyr_s[lvl].shape[1], pyr_s[lvl].shape[0]), interpolation=cv2.INTER_AREA)
+        a3 = alpha_lvl[:, :, None]
+        blended_pyr.append(pyr_s[lvl] * (1.0 - a3) + pyr_g[lvl] * a3)
+
+    rec = np.clip(_reconstruct_pyramid(blended_pyr)[:rh, :rw], 0.0, 1.0)
+    gate = _smoothstep(effective_alpha[roi] / 0.03)[:, :, None]
+    mixed = orig_patch[roi] * (1.0 - gate) + rec * gate
+    out = orig_patch.copy()
+    nz_roi = nz[roi]
+    out[roi][nz_roi] = mixed[nz_roi]
+    return np.clip(out, 0.0, 1.0).astype(np.float32, copy=False)
+
+
 def restore_crop_window(
     original_images: np.ndarray,
     cropped_images: np.ndarray,
@@ -693,6 +1254,10 @@ def restore_crop_window(
     resize_method: str = "lanczos",
     invert_mask: bool = False,
     color_match: str = "none",
+    blend_mode: str = "alpha",
+    detail_match: float = 0.0,
+    grain_match: float = 0.0,
+    holdout_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     orig = _finite_float_array(original_images)
     crop = _finite_float_array(cropped_images)
@@ -711,6 +1276,13 @@ def restore_crop_window(
     if color_mode not in _COLOR_MATCH_MODES:
         raise MaskDataError(f"Unsupported color_match: {color_match!r}")
 
+    blend_key = str(blend_mode or "alpha").strip().lower()
+    if blend_key not in _BLEND_MODES:
+        raise MaskDataError(f"Unsupported blend_mode: {blend_mode!r}")
+
+    detail_amt = max(0.0, min(1.5, float(detail_match or 0.0)))
+    grain_amt = max(0.0, min(1.5, float(grain_match or 0.0)))
+
     orig_t, orig_h, orig_w, orig_c = orig.shape
     crop_t, _, _, crop_c = crop.shape
     info = parse_crop_info(crop_info, orig_h=orig_h, orig_w=orig_w)
@@ -718,18 +1290,8 @@ def restore_crop_window(
     target_w = right - left
     target_h = bottom - top
 
-    mask_arr: np.ndarray | None = None
-    mask_is_full = False
-    if mask is not None:
-        mask_arr = _finite_float_array(mask)
-        if mask_arr.ndim == 2:
-            mask_arr = mask_arr[None, :, :]
-        if mask_arr.ndim != 3:
-            raise MaskDataError("mask must have shape T x H x W or H x W")
-        if mask_arr.shape[0] < 1:
-            raise MaskDataError("mask must be non-empty")
-        mask_arr = np.clip(mask_arr, 0.0, 1.0)
-        mask_is_full = mask_arr.shape[1] == orig_h and mask_arr.shape[2] == orig_w
+    mask_arr, mask_is_full = _prepare_mask_input(mask, orig_h, orig_w, "mask")
+    holdout_arr, holdout_is_full = _prepare_mask_input(holdout_mask, orig_h, orig_w, "holdout_mask")
 
     output = np.clip(orig, 0.0, 1.0).copy()
     applied_mask = np.zeros((orig_t, orig_h, orig_w), dtype=np.float32)
@@ -758,6 +1320,46 @@ def restore_crop_window(
     blend_c = min(orig_c, crop_c)
     crop_full_timeline = crop_t == orig_t and orig_t > 1
 
+    # When lab_ring runs over a multi-frame clip, gently smooth per-frame shift/scale
+    # across neighbors using O(1) lightweight per-frame summary stats.
+    lab_ring_params: list[tuple[np.ndarray, np.ndarray, bool]] | None = None
+    if color_mode == "lab_ring" and blend_c >= 3 and write_count >= 3:
+        raw_stats: list[tuple[np.ndarray, np.ndarray, bool]] = []
+        for step in range(write_count):
+            orig_idx = start_frame + step
+            crop_idx = 0 if crop_t == 1 else (orig_idx if crop_full_timeline else step)
+            cp = _resize_hw(crop[crop_idx], target_h, target_w, method=resize_method)[:, :, :blend_c]
+            op = output[orig_idx, top:bottom, left:right, :blend_c]
+            if mask_arr is None:
+                la = window_edge
+            else:
+                lm = _sample_local_mask(mask_arr, mask_is_full, orig_t, orig_idx, step, top, bottom, left, right, target_h, target_w)
+                if invert_mask:
+                    lm = 1.0 - lm
+                la = np.clip(lm, 0.0, 1.0) * window_edge if feather_px > 0 else np.clip(lm, 0.0, 1.0)
+            lh = (
+                _sample_local_mask(holdout_arr, holdout_is_full, orig_t, orig_idx, step, top, bottom, left, right, target_h, target_w)
+                if holdout_arr is not None
+                else None
+            )
+            ea = np.clip(la * (1.0 - lh), 0.0, 1.0) if lh is not None else la
+            ring = _build_outer_ring(la, ea, lh)
+            raw_stats.append(_lab_ring_stats(_rgb_to_lab(op), _rgb_to_lab(cp), ring))
+
+        lab_ring_params = []
+        for i in range(write_count):
+            sh, sc, ok = raw_stats[i]
+            if not ok:
+                lab_ring_params.append((sh, sc, False))
+                continue
+            acc_sh, acc_sc, w_tot = sh * 0.5, sc * 0.5, 0.5
+            for nb in (i - 1, i + 1):
+                if 0 <= nb < write_count and raw_stats[nb][2]:
+                    acc_sh = acc_sh + raw_stats[nb][0] * 0.25
+                    acc_sc = acc_sc + raw_stats[nb][1] * 0.25
+                    w_tot += 0.25
+            lab_ring_params.append(((acc_sh / w_tot).astype(np.float32), (acc_sc / w_tot).astype(np.float32), True))
+
     for step in range(write_count):
         orig_idx = start_frame + step
         if crop_t == 1:
@@ -773,30 +1375,39 @@ def restore_crop_window(
         if mask_arr is None:
             local_alpha = window_edge
         else:
-            t_mask = mask_arr.shape[0]
-            if t_mask == 1:
-                m_idx = 0
-            elif t_mask == orig_t:
-                m_idx = orig_idx
-            else:
-                m_idx = min(step, t_mask - 1)
-
-            raw_m = mask_arr[m_idx]
-            if mask_is_full:
-                local_m = raw_m[top:bottom, left:right]
-            else:
-                local_m = _resize_hw(raw_m, target_h, target_w, method="bilinear")
-
+            local_m = _sample_local_mask(
+                mask_arr, mask_is_full, orig_t, orig_idx, step, top, bottom, left, right, target_h, target_w
+            )
             if invert_mask:
                 local_m = 1.0 - local_m
             local_alpha = np.clip(local_m, 0.0, 1.0)
             if feather_px > 0:
                 local_alpha = local_alpha * window_edge
 
+        local_holdout: np.ndarray | None = None
+        if holdout_arr is not None:
+            local_holdout = _sample_local_mask(
+                holdout_arr, holdout_is_full, orig_t, orig_idx, step, top, bottom, left, right, target_h, target_w
+            )
+            effective_alpha = np.clip(local_alpha * (1.0 - local_holdout), 0.0, 1.0).astype(np.float32, copy=False)
+        else:
+            effective_alpha = local_alpha
+
+        has_active = bool(np.any(effective_alpha > 0.0))
+        if has_active:
+            crop_rgb = crop_patch[:, :, :blend_c]
+            need_ring = (
+                (color_mode in ("lab_ring", "harmonic_seam") and blend_c >= 3)
+                or (detail_amt > 0.0 and blend_c >= 3)
+                or (grain_amt > 0.0 and blend_c >= 3)
+            )
+            ring = _build_outer_ring(local_alpha, effective_alpha, local_holdout) if need_ring else None
+
             if color_mode == "mean_std":
                 border = local_alpha < 0.05
+                if local_holdout is not None:
+                    border = border & (local_holdout <= 0.05)
                 if int(np.count_nonzero(border)) >= 16:
-                    crop_rgb = crop_patch[:, :, :blend_c]
                     orig_b = orig_patch[border]
                     crop_b = crop_rgb[border]
                     orig_mean = orig_b.mean(axis=0)
@@ -808,17 +1419,248 @@ def restore_crop_window(
                         np.clip(orig_std / np.maximum(crop_std, 1e-4), 0.7, 1.4),
                         1.0,
                     )
-                    adjusted = np.clip((crop_rgb - crop_mean) * scale + orig_mean, 0.0, 1.0)
-                    crop_patch = crop_patch.copy()
-                    crop_patch[:, :, :blend_c] = adjusted
+                    crop_rgb = np.clip((crop_rgb - crop_mean) * scale + orig_mean, 0.0, 1.0)
+            elif color_mode == "lab_ring" and blend_c >= 3 and ring is not None:
+                orig_lab = _rgb_to_lab(orig_patch)
+                crop_lab = _rgb_to_lab(crop_rgb)
+                if lab_ring_params is not None:
+                    sh, sc, ok = lab_ring_params[step]
+                else:
+                    sh, sc, ok = _lab_ring_stats(orig_lab, crop_lab, ring)
+                if ok:
+                    crop_rgb = _apply_lab_ring_stats(crop_lab, ring, sh, sc)
+            elif color_mode == "harmonic_seam" and blend_c >= 3:
+                orig_lab = _rgb_to_lab(orig_patch)
+                crop_lab = _rgb_to_lab(crop_rgb)
+                residual = _solve_harmonic_residual(orig_lab, crop_lab, effective_alpha, local_holdout)
+                adj_lab = crop_lab + residual
+                adj_lab[..., 0] = np.clip(adj_lab[..., 0], 0.0, 100.0)
+                adj_lab[..., 1] = np.clip(adj_lab[..., 1], -127.0, 127.0)
+                adj_lab[..., 2] = np.clip(adj_lab[..., 2], -127.0, 127.0)
+                crop_rgb = _lab_to_rgb(adj_lab)
 
-        alpha_3d = local_alpha[:, :, None]
-        output[orig_idx, top:bottom, left:right, :blend_c] = (
-            crop_patch[:, :, :blend_c] * alpha_3d + orig_patch * (1.0 - alpha_3d)
-        )
-        applied_mask[orig_idx, top:bottom, left:right] = local_alpha
+            if detail_amt > 0.0 and blend_c >= 3 and ring is not None:
+                crop_rgb = _apply_detail_match(orig_patch, crop_rgb, ring, effective_alpha, detail_amt)
+
+            if grain_amt > 0.0 and blend_c >= 3 and ring is not None:
+                crop_rgb = _apply_grain_match(orig_patch, crop_rgb, ring, effective_alpha, grain_amt, orig_idx)
+
+            if blend_key == "multiband" and blend_c >= 3:
+                blended_patch = _blend_multiband_patch(orig_patch, crop_rgb, effective_alpha)
+            else:
+                alpha_3d = effective_alpha[:, :, None]
+                blended_patch = crop_rgb * alpha_3d + orig_patch * (1.0 - alpha_3d)
+                blended_patch = np.where(effective_alpha[:, :, None] > 0.0, blended_patch, orig_patch)
+
+            output[orig_idx, top:bottom, left:right, :blend_c] = blended_patch
+
+        applied_mask[orig_idx, top:bottom, left:right] = effective_alpha
 
     return np.clip(output, 0.0, 1.0), np.clip(applied_mask, 0.0, 1.0)
+
+
+_ALIGN_MODES = ("auto_sift_affine", "auto_sift_similarity", "resize_only")
+
+
+def _detect_replicate_pad_bounds(frame_rgb: np.ndarray) -> tuple[int, int]:
+    """Detect trailing replicate-padded right columns and bottom rows (e.g. mod-32 padding)."""
+    h, w = frame_rgb.shape[:2]
+    tol = 1.5 / 255.0
+    valid_w = w
+    if w >= 64:
+        col_limit = max(32, w // 2)
+        run_w = w
+        for col in range(w - 1, col_limit, -1):
+            if float(np.mean(np.abs(frame_rgb[:, col] - frame_rgb[:, col - 1]))) <= tol:
+                run_w = col
+            else:
+                break
+        if w - run_w >= 2:
+            valid_w = max(32, run_w)
+
+    valid_h = h
+    if h >= 64:
+        row_limit = max(32, h // 2)
+        run_h = h
+        for row in range(h - 1, row_limit, -1):
+            if float(np.mean(np.abs(frame_rgb[row, :valid_w] - frame_rgb[row - 1, :valid_w]))) <= tol:
+                run_h = row
+            else:
+                break
+        if h - run_h >= 2:
+            valid_h = max(32, run_h)
+
+    return valid_w, valid_h
+
+
+def _fit_sift_homography_warp(
+    base_rgb: np.ndarray,
+    anch_rgb: np.ndarray,
+    ring_mask: np.ndarray,
+    *,
+    affine_full: bool,
+) -> tuple[np.ndarray, dict[str, Any]] | None:
+    if cv2 is None or not hasattr(cv2, "SIFT_create"):
+        return None
+    h, w = base_rgb.shape[:2]
+    if int(np.count_nonzero(ring_mask)) < 64:
+        return None
+    base_gray = cv2.cvtColor(np.clip(np.round(base_rgb * 255.0), 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    anch_u8 = np.clip(np.round(anch_rgb * 255.0), 0, 255).astype(np.uint8)
+    anch_gray = cv2.cvtColor(anch_u8, cv2.COLOR_RGB2GRAY)
+
+    sift = cv2.SIFT_create(nfeatures=6000)
+    kp1, des1 = sift.detectAndCompute(base_gray, ring_mask.astype(np.uint8) * 255)
+    kp2, des2 = sift.detectAndCompute(anch_gray, None)
+    if des1 is None or des2 is None or len(kp1) < 10 or len(kp2) < 10:
+        return None
+
+    matches = cv2.BFMatcher().knnMatch(des2, des1, k=2)
+    good = [m for pair in matches if len(pair) == 2 for m, n in (pair,) if m.distance < 0.72 * n.distance]
+    if len(good) < 10:
+        return None
+
+    pts2 = np.float32([kp2[m.queryIdx].pt for m in good])
+    pts1 = np.float32([kp1[m.trainIdx].pt for m in good])
+    estimator = cv2.estimateAffine2D if affine_full else cv2.estimateAffinePartial2D
+    mat, inliers = estimator(pts2, pts1, method=cv2.RANSAC, ransacReprojThreshold=2.5)
+    if mat is None or inliers is None:
+        return None
+
+    inlier_cnt = int(inliers.sum())
+    sx = float(math.hypot(float(mat[0, 0]), float(mat[1, 0])))
+    sy = float(math.hypot(float(mat[0, 1]), float(mat[1, 1])))
+    cos_ang = abs(float(mat[0, 0]) * float(mat[0, 1]) + float(mat[1, 0]) * float(mat[1, 1])) / max(sx * sy, 1e-6)
+    ratio = sx / max(sy, 1e-6)
+    if inlier_cnt < 10 or not (0.45 <= sx <= 2.2) or not (0.45 <= sy <= 2.2) or not (0.80 <= ratio <= 1.25) or cos_ang >= 0.18:
+        return None
+
+    warped_u8 = cv2.warpAffine(anch_u8, mat, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
+    warped = np.clip(warped_u8.astype(np.float32) / 255.0, 0.0, 1.0)
+    return warped, {
+        "mode_used": "auto_sift_affine" if affine_full else "auto_sift_similarity",
+        "inliers": inlier_cnt,
+        "sx": round(sx, 4),
+        "sy": round(sy, 4),
+        "tx": round(float(mat[0, 2]), 2),
+        "ty": round(float(mat[1, 2]), 2),
+    }
+
+
+def align_and_composite_anchor(
+    base_crop_images: np.ndarray,
+    anchor_image: np.ndarray,
+    crop_mask: np.ndarray,
+    *,
+    frame_index: int = 0,
+    align_mode: str = "auto_sift_affine",
+    color_match: str = "harmonic_seam",
+    blend_mode: str = "multiband",
+    detail_match: float = 0.45,
+    grain_match: float = 0.80,
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    """Align an edited anchor PNG onto a padded working frame and lock outside-mask pixels exact."""
+    base = _finite_float_array(base_crop_images)
+    if base.ndim == 3:
+        base = base[None, :, :, :]
+    if base.ndim != 4 or base.shape[0] < 1 or base.shape[1] < 1 or base.shape[2] < 1 or base.shape[3] < 1:
+        raise MaskDataError("base_crop_images must have shape T x H x W x C or H x W x C")
+
+    anch = _finite_float_array(anchor_image)
+    if anch.ndim == 3:
+        anch = anch[None, :, :, :]
+    if anch.ndim != 4 or anch.shape[0] < 1 or anch.shape[1] < 1 or anch.shape[2] < 1 or anch.shape[3] < 1:
+        raise MaskDataError("anchor_image must have shape B x H x W x C or H x W x C")
+
+    msk = _finite_float_array(crop_mask)
+    if msk.ndim == 4 and msk.shape[-1] == 1:
+        msk = msk[..., 0]
+    if msk.ndim == 2:
+        msk = msk[None, :, :]
+    if msk.ndim != 3 or msk.shape[0] < 1:
+        raise MaskDataError("crop_mask must have shape T x H x W or H x W")
+
+    align_key = str(align_mode or "auto_sift_affine").strip().lower()
+    if align_key not in _ALIGN_MODES:
+        raise MaskDataError(f"Unsupported align_mode: {align_mode!r}")
+
+    t, h, w, c = base.shape
+    idx = int(frame_index)
+    if idx < 0:
+        idx = t + idx
+    idx = max(0, min(t - 1, idx))
+
+    blend_c = min(c, 3)
+    base_f = np.clip(base[idx], 0.0, 1.0).astype(np.float32, copy=False)
+    base_rgb = np.repeat(base_f, 3, axis=-1) if blend_c == 1 else base_f[:, :, :3]
+
+    anch_raw = np.clip(anch[0], 0.0, 1.0).astype(np.float32, copy=False)
+    anch_rgb = np.repeat(anch_raw[:, :, :1], 3, axis=-1) if anch_raw.shape[2] < 3 else anch_raw[:, :, :3]
+
+    mask_f = np.clip(msk[min(idx, msk.shape[0] - 1)], 0.0, 1.0).astype(np.float32, copy=False)
+    if mask_f.shape != (h, w):
+        mask_f = _resize_hw(mask_f, h, w, method="bilinear")
+
+    warped_info: tuple[np.ndarray, dict[str, Any]] | None = None
+    if align_key in ("auto_sift_affine", "auto_sift_similarity") and cv2 is not None and hasattr(cv2, "SIFT_create"):
+        valid_w, valid_h = _detect_replicate_pad_bounds(base_rgb)
+        valid_box = np.zeros((h, w), dtype=bool)
+        valid_box[:valid_h, :valid_w] = True
+        dist_out = _distance_outside(mask_f >= 0.04)
+        ring = valid_box & (mask_f < 0.04) & (dist_out >= 4.0) & (dist_out <= 220.0)
+        if int(np.count_nonzero(ring)) < 256:
+            ring = valid_box & (mask_f < 0.04)
+
+        if align_key == "auto_sift_affine":
+            warped_info = _fit_sift_homography_warp(base_rgb, anch_rgb, ring, affine_full=True)
+            if warped_info is None:
+                warped_info = _fit_sift_homography_warp(base_rgb, anch_rgb, ring, affine_full=False)
+        else:
+            warped_info = _fit_sift_homography_warp(base_rgb, anch_rgb, ring, affine_full=False)
+
+    if warped_info is None:
+        warped_rgb = _resize_hw(anch_rgb, h, w, method="lanczos")
+        meta: dict[str, Any] = {
+            "mode_used": "resize_only",
+            "inliers": 0,
+            "sx": round(float(w) / float(max(1, anch_rgb.shape[1])), 4),
+            "sy": round(float(h) / float(max(1, anch_rgb.shape[0])), 4),
+            "tx": 0.0,
+            "ty": 0.0,
+        }
+    else:
+        warped_rgb, meta = warped_info
+
+    full_crop = plan_crop_window((1, h, w), None, {"mode": "full"})
+    comp_rgb, applied = restore_crop_window(
+        base_rgb[None],
+        warped_rgb[None],
+        full_crop,
+        mask=mask_f[None],
+        color_match=color_match,
+        blend_mode=blend_mode,
+        detail_match=detail_match,
+        grain_match=grain_match,
+    )
+    outside = applied == 0.0
+    outside_diff = float(np.max(np.abs(comp_rgb[outside] - base_rgb[None][outside]))) if np.any(outside) else 0.0
+
+    if c != 3:
+        out_frame = base_f.copy()
+        if c == 1:
+            out_frame[:, :, 0] = comp_rgb[0].mean(axis=-1)
+        else:
+            out_frame[:, :, :3] = comp_rgb[0]
+        comp_out = out_frame[None]
+    else:
+        comp_out = comp_rgb
+
+    report = {
+        **meta,
+        "resolved_frame_idx": int(idx),
+        "outside_max_diff": round(outside_diff, 6),
+    }
+    return np.clip(comp_out, 0.0, 1.0).astype(np.float32, copy=False), int(idx), report
 
 
 def _sam3_prompt(prompt: Any, frame: int, frame_count: int | None, label: str) -> dict[str, Any]:
@@ -2733,7 +3575,7 @@ __all__ = [
     "MAX_RAW_TRACKING_CACHE_ITEM_BYTES", "MAX_RAW_TRACKING_CACHE_SOURCE_BYTES",
     "MaskDataError", "MaskSourceMismatch", "MaskRefinementError",
     "frame_fingerprint", "optical_flow_available", "normalize_crop_settings", "mask_extent", "plan_crop_window",
-    "parse_crop_info", "restore_crop_window",
+    "parse_crop_info", "restore_crop_window", "align_and_composite_anchor",
     "parse_mask_data", "canonical_mask_data", "canonicalize_mask_data",
     "rasterize_events", "refine_rectangle", "propagate_masks", "postprocess_mask",
     "derive_edit_base_sequence", "build_mask_sequence", "encode_preview_assets", "cache_preview_assets",

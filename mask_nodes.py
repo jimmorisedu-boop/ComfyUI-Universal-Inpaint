@@ -30,6 +30,7 @@ from .mask_core import (
     canonical_mask_data,
     encode_preview_assets,
     frame_fingerprint,
+    align_and_composite_anchor,
     mask_extent,
     optical_flow_available,
     parse_mask_data,
@@ -40,6 +41,12 @@ from .mask_core import (
     restore_crop_window,
 )
 from .mask_sam3_video import SAM3VideoError, _overlay_events, _prompt_events, calculate_frame
+from .inpaint_padding import (
+    THSFrameExactTrim,
+    THSFramePadToMultiple,
+    THSFrameRemovePadding,
+    THSH3PadSourceLatentInputs,
+)
 
 
 SAM3_FRAME_PREVIEW = "sam3_frame_v1"
@@ -751,7 +758,11 @@ class THSUniversalMaskRestoreCrop:
                 "edge_feather": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1}),
                 "resize_method": (["lanczos", "bicubic", "bilinear", "area", "nearest"], {"default": "lanczos"}),
                 "invert_mask": ("BOOLEAN", {"default": False}),
-                "color_match": (["none", "mean_std"], {"default": "none"}),
+                "color_match": (["none", "mean_std", "lab_ring", "harmonic_seam"], {"default": "none"}),
+                "blend_mode": (["alpha", "multiband"], {"default": "alpha"}),
+                "detail_match": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05}),
+                "grain_match": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.5, "step": 0.05}),
+                "holdout_mask": ("MASK",),
             },
         }
 
@@ -780,10 +791,15 @@ class THSUniversalMaskRestoreCrop:
         resize_method: str = "lanczos",
         invert_mask: bool = False,
         color_match: str = "none",
+        blend_mode: str = "alpha",
+        detail_match: float = 0.0,
+        grain_match: float = 0.0,
+        holdout_mask: Any = None,
     ):
         orig = _normalize_images(_image_array(original_images))
         crop = _normalize_images(_image_array(cropped_images))
         mask_arr = _normalize_images(_mask_array(mask)) if mask is not None else None
+        holdout_arr = _normalize_images(_mask_array(holdout_mask)) if holdout_mask is not None else None
         feather = 0 if edge_feather is None else int(edge_feather)
         restored, applied_mask = restore_crop_window(
             orig,
@@ -794,23 +810,102 @@ class THSUniversalMaskRestoreCrop:
             resize_method=resize_method,
             invert_mask=bool(invert_mask),
             color_match=color_match,
+            blend_mode=blend_mode,
+            detail_match=float(0.0 if detail_match is None else detail_match),
+            grain_match=float(0.0 if grain_match is None else grain_match),
+            holdout_mask=holdout_arr,
         )
         return (_torch_tensor(restored), _torch_tensor(applied_mask))
+
+
+class THSUniversalAnchorAlignComposite:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "base_crop_images": ("IMAGE",),
+                "anchor_image": ("IMAGE",),
+                "crop_mask": ("MASK",),
+            },
+            "optional": {
+                "frame_index": ("INT", {"default": 0, "min": -4096, "max": 4096, "step": 1}),
+                "align_mode": (["auto_sift_affine", "auto_sift_similarity", "resize_only"], {"default": "auto_sift_affine"}),
+                "color_match": (["harmonic_seam", "lab_ring", "none"], {"default": "harmonic_seam"}),
+                "blend_mode": (["multiband", "alpha"], {"default": "multiband"}),
+                "detail_match": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 1.5, "step": 0.05}),
+                "grain_match": ("FLOAT", {"default": 0.80, "min": 0.0, "max": 1.5, "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "INT", "STRING")
+    RETURN_NAMES = ("aligned_anchor", "resolved_frame_idx", "align_report")
+    FUNCTION = "run"
+    CATEGORY = "DAI/Universal Mask Editor"
+    SEARCH_ALIASES = [
+        "dai",
+        "dai anchor align",
+        "anchor align",
+        "align guide",
+    ]
+    OUTPUT_NODE = False
+
+    def run(
+        self,
+        base_crop_images: Any,
+        anchor_image: Any,
+        crop_mask: Any,
+        frame_index: int = 0,
+        align_mode: str = "auto_sift_affine",
+        color_match: str = "harmonic_seam",
+        blend_mode: str = "multiband",
+        detail_match: float = 0.45,
+        grain_match: float = 0.80,
+    ):
+        base = _normalize_images(_image_array(base_crop_images))
+        anchor = _normalize_images(_image_array(anchor_image))
+        mask = _normalize_images(_mask_array(crop_mask))
+        aligned, resolved_idx, report = align_and_composite_anchor(
+            base,
+            anchor,
+            mask,
+            frame_index=int(0 if frame_index is None else frame_index),
+            align_mode=align_mode,
+            color_match=color_match,
+            blend_mode=blend_mode,
+            detail_match=float(0.0 if detail_match is None else detail_match),
+            grain_match=float(0.0 if grain_match is None else grain_match),
+        )
+        return (_torch_tensor(aligned), int(resolved_idx), json.dumps(report, ensure_ascii=False))
 
 
 NODE_CLASS_MAPPINGS = {
     "THSUniversalMaskEditor": THSUniversalMaskEditor,
     "THSUniversalMaskRestoreCrop": THSUniversalMaskRestoreCrop,
+    "THSUniversalAnchorAlignComposite": THSUniversalAnchorAlignComposite,
+    "THSFramePadToMultiple": THSFramePadToMultiple,
+    "THSFrameRemovePadding": THSFrameRemovePadding,
+    "THSFrameExactTrim": THSFrameExactTrim,
+    "THSH3PadSourceLatentInputs": THSH3PadSourceLatentInputs,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "THSUniversalMaskEditor": "DAI Video Mask Editor",
     "THSUniversalMaskRestoreCrop": "DAI Video Mask Restore Crop",
+    "THSUniversalAnchorAlignComposite": "DAI Video Anchor Align & Lock",
+    "THSFramePadToMultiple": "DAI Video Frame Pad to Multiple",
+    "THSFrameRemovePadding": "DAI Video Frame Remove Padding",
+    "THSFrameExactTrim": "DAI Video Frame Exact Trim",
+    "THSH3PadSourceLatentInputs": "DAI H3 Pad Source Latent Inputs",
 }
 
 
 __all__ = [
     "THSUniversalMaskEditor",
     "THSUniversalMaskRestoreCrop",
+    "THSUniversalAnchorAlignComposite",
+    "THSFramePadToMultiple",
+    "THSFrameRemovePadding",
+    "THSFrameExactTrim",
+    "THSH3PadSourceLatentInputs",
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
 ]

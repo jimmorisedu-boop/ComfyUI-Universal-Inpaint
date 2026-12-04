@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 — Production Video Inpainting Workflows, Harmonic Multiband Compositor & SIFT Anchor Lock
+
+- Added **5 curated production video inpainting workflows** in [`workflows/`](workflows/):
+  - `MiniMax_Clean_Plate_Quality.json` (clean-plate object removal via `MinimaxVideoRemover`)
+  - `H3_Text_Inpaint_Quality.json` (text-prompt surface/detail edit via MiniMax H3)
+  - `H3_Universal_Inpaint_Quality.json` (reference-photo replacement via MiniMax H3)
+  - `H3_Anchored_Inpaint_Quality.json` (auto-aligned unaligned `3:4` first-frame anchor edit via `THSUniversalAnchorAlignComposite` + H3)
+  - `H3_Two_Stage_Inpaint_Quality.json` (Stage 1 clean plate + Stage 2 H3 insertion with `denoise=0.98` for geometry changes)
+- Upgraded `THSUniversalMaskRestoreCrop` (`mask_core.py` + `mask_nodes.py`) with **`harmonic_seam`** Laplace boundary color matching, **`multiband`** Laplacian pyramid blending, **`detail_match`**, **`grain_match`**, and foreground **`holdout_mask`** locking while guaranteeing **`0.0 px`** outside-mask difference.
+- Added **`THSUniversalAnchorAlignComposite`** (*DAI Video Anchor Align & Lock*) for automatic **`auto_sift_affine`** / **`auto_sift_similarity`** alignment of unaligned anchor frames with safe `resize_only` fallback on low-texture macro shots.
+- Bundled 4 self-contained padding & trimming nodes (`inpaint_padding.py`): `THSFramePadToMultiple`, `THSFrameRemovePadding`, `THSFrameExactTrim`, and `THSH3PadSourceLatentInputs` so all 5 production workflows run without private helper packages.
+- Fixed torch-less CI test execution across `tests/test_mask_node_contract.py` and `tests/test_mask_sam3_video.py`, and added schema/link/placeholder tests covering all 6 workflows (`tests/test_workflow_structure.py`) plus padding tests (`tests/test_inpaint_padding.py`).
+- Added illustrated workflow guide [`docs/WORKFLOWS_RU.md`](docs/WORKFLOWS_RU.md), full 7-node reference [`docs/NODES_RU.md`](docs/NODES_RU.md), UI screenshots, contact sheets, and showreel video preview (`docs/videos/universal_inpaint_showreel_720p30.mp4`).
+
 ## 0.2.0 — Standalone Video Mask Editor & Hover-Only Zero-Shift UI
 
 - Scoped the repository and ComfyUI package exclusively to `THSUniversalMaskEditor` (`Video Mask Editor`).

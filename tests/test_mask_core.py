@@ -697,3 +697,373 @@ def test_build_mask_sequence_and_cache_preview_emit_per_layer_masks(tmp_path, mo
     assert "l-2" not in descriptors[0]["layer_masks"]
     assert "l-2" in descriptors[2]["layer_masks"]
 
+
+def _feathered_rect_mask(t: int, h: int, w: int, y0: int, y1: int, x0: int, x1: int, feather: int = 8) -> np.ndarray:
+    import ths_universal_inpaint.mask_core as core
+
+    mask = np.zeros((t, h, w), dtype=np.float32)
+    mask[:, y0:y1, x0:x1] = 1.0
+    return core.postprocess_mask(mask, grow=0, feather=feather)
+
+
+def test_restore_crop_finishing_zero_outside_and_harmonic_gradient_match():
+    import ths_universal_inpaint.mask_core as core
+
+    t, h, w = 3, 128, 128
+    # Smooth horizontal illumination gradient across the scene.
+    x = np.linspace(-0.15, 0.15, w, dtype=np.float32)[None, None, :, None]
+    y = np.linspace(-0.04, 0.04, h, dtype=np.float32)[None, :, None, None]
+    base = np.clip(0.50 + x + y, 0.08, 0.92)
+    source = np.repeat(np.repeat(base, t, axis=0), 3, axis=-1).astype(np.float32)
+    # Generated crop lacks the left-to-right lighting gradient and has a slight hue tint.
+    crop = np.full((t, h, w, 3), np.array([0.48, 0.52, 0.49], dtype=np.float32), dtype=np.float32)
+    crop_info = core.plan_crop_window(source.shape[:3], None, {"mode": "full"})
+    mask = _feathered_rect_mask(t, h, w, 36, 92, 32, 96, feather=8)
+
+    out_mean, _ = core.restore_crop_window(source, crop, crop_info, mask=mask, color_match="mean_std")
+    out_lab, _ = core.restore_crop_window(source, crop, crop_info, mask=mask, color_match="lab_ring")
+    out_harm, applied = core.restore_crop_window(
+        source,
+        crop,
+        crop_info,
+        mask=mask,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        detail_match=0.6,
+        grain_match=1.0,
+    )
+
+    outside = applied == 0.0
+    assert np.any(outside)
+    assert float(np.max(np.abs(out_lab[outside] - source[outside]))) == 0.0
+    assert float(np.max(np.abs(out_harm[outside] - source[outside]))) == 0.0
+
+    interior = (applied > 0.99)
+    err_mean = float(np.mean(np.abs(out_mean[interior] - source[interior])))
+    err_lab = float(np.mean(np.abs(out_lab[interior] - source[interior])))
+    err_harm = float(np.mean(np.abs(out_harm[interior] - source[interior])))
+    assert err_harm < err_mean * 0.45
+    assert err_harm < err_lab * 0.45
+
+
+def test_restore_crop_harmonic_multiband_does_not_bleed_high_contrast_neighbor():
+    import ths_universal_inpaint.mask_core as core
+
+    t, h, w = 2, 128, 128
+    # White shirt interior adjacent to dark black lapels on left & right (like Case A).
+    source = np.full((t, h, w, 3), 0.92, dtype=np.float32)
+    source[:, :, :38, :] = 0.02
+    source[:, :, 90:, :] = 0.02
+    crop = source.copy()
+    # Slight brightness mismatch across the generated shirt region while keeping dark lapels intact.
+    crop[:, :, 38:90, :] = 0.87
+    mask = _feathered_rect_mask(t, h, w, 34, 94, 44, 84, feather=6)
+    crop_info = core.plan_crop_window(source.shape[:3], None, {"mode": "full"})
+
+    out, applied = core.restore_crop_window(
+        source,
+        crop,
+        crop_info,
+        mask=mask,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        detail_match=0.5,
+        grain_match=0.5,
+    )
+    outside = applied == 0.0
+    assert float(np.max(np.abs(out[outside] - source[outside]))) == 0.0
+    # Dark lapels must never pull the white shirt brightness down toward 0.
+    interior_luma = out[:, 44:84, 52:76, :].mean()
+    assert interior_luma > 0.88
+    assert float(out[:, 44:84, 44:84, :].min()) > 0.87
+
+    # Uniform crop shift across the whole crop (even clipped at 0.02 dark lapels) lifts shirt > 0.895 without dark bleed.
+    shifted_crop = np.clip(source - 0.05, 0.0, 1.0)
+    out_shifted, applied_shifted = core.restore_crop_window(
+        source,
+        shifted_crop,
+        crop_info,
+        mask=mask,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+    )
+    assert float(np.max(np.abs(out_shifted[applied_shifted == 0.0] - source[applied_shifted == 0.0]))) == 0.0
+    assert float(out_shifted[:, 44:84, 52:76, :].mean()) > 0.895
+    assert float(out_shifted[:, 44:84, 44:84, :].min()) > 0.885
+
+
+def test_restore_crop_grain_and_detail_match_and_temporal_noise():
+    import ths_universal_inpaint.mask_core as core
+
+    rng = np.random.default_rng(7)
+    t, h, w = 3, 128, 128
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    pattern = 0.50 + 0.08 * np.sin(xx * 0.6) * np.sin(yy * 0.6)
+    clean_plate = np.repeat(np.repeat(pattern[None, ..., None], t, axis=0), 3, axis=-1)
+    # 1) Noiseless plate: grain_match adds near-zero noise.
+    crop_clean = clean_plate.copy()
+    mask = _feathered_rect_mask(t, h, w, 32, 96, 32, 96, feather=6)
+    crop_info = core.plan_crop_window(clean_plate.shape[:3], None, {"mode": "full"})
+    out_clean, _ = core.restore_crop_window(
+        clean_plate, crop_clean, crop_info, mask=mask, color_match="none", grain_match=1.0, detail_match=1.0
+    )
+    assert float(np.std(out_clean[:, 40:88, 40:88, :] - clean_plate[:, 40:88, 40:88, :])) < 0.01
+
+    # 2) Noisy textured plate vs smooth blurred generated center: grain_match + detail_match restore both.
+    noisy_src = np.clip(clean_plate + rng.normal(0.0, 0.025, size=clean_plate.shape).astype(np.float32), 0.0, 1.0)
+    blurred_crop = np.stack([core._gaussian_blur(clean_plate[i], 2.0) for i in range(t)], axis=0)
+    out_matched, applied = core.restore_crop_window(
+        noisy_src,
+        blurred_crop,
+        crop_info,
+        mask=mask,
+        color_match="none",
+        detail_match=1.0,
+        grain_match=1.0,
+    )
+    assert float(np.max(np.abs(out_matched[applied == 0.0] - noisy_src[applied == 0.0]))) == 0.0
+    hp_before = float(np.std(blurred_crop[0, 44:84, 44:84, :] - core._gaussian_blur(blurred_crop[0], 0.9)[44:84, 44:84, :]))
+    hp_after = float(np.std(out_matched[0, 44:84, 44:84, :] - core._gaussian_blur(out_matched[0], 0.9)[44:84, 44:84, :]))
+    assert hp_after > hp_before * 2.0
+    # Temporal grain must vary frame to frame (not frozen screen door).
+    assert float(np.mean(np.abs(out_matched[0, 44:84, 44:84, :] - out_matched[1, 44:84, 44:84, :]))) > 0.005
+
+
+def test_restore_crop_grain_calibrated_ratio_and_dark_bokeh_chroma_suppression():
+    import ths_universal_inpaint.mask_core as core
+
+    rng = np.random.default_rng(19)
+    t, h, w = 2, 128, 128
+    # 1) Flat noisy midtone plate with noiseless generated core -> output Immerkaer MAD matches ring within [0.80, 1.20].
+    flat_noisy = np.clip(0.50 + rng.normal(0.0, 0.020, size=(t, h, w, 3)).astype(np.float32), 0.0, 1.0)
+    flat_crop = np.full((t, h, w, 3), 0.50, dtype=np.float32)
+    mask = _feathered_rect_mask(t, h, w, 36, 92, 36, 92, feather=6)
+    crop_info = core.plan_crop_window(flat_noisy.shape[:3], None, {"mode": "full"})
+
+    out_flat, _ = core.restore_crop_window(
+        flat_noisy, flat_crop, crop_info, mask=mask, color_match="none", grain_match=1.0
+    )
+    ring_imm = float(1.4826 * np.median(np.abs(core._immerkaer_noise_map(core._rgb_to_ycbcr(flat_noisy[0])[..., 0])[10:30, 10:118])))
+    core_imm = float(1.4826 * np.median(np.abs(core._immerkaer_noise_map(core._rgb_to_ycbcr(out_flat[0])[..., 0])[46:82, 46:82])))
+    ratio = core_imm / max(ring_imm, 1e-6)
+    assert 0.80 <= ratio <= 1.20
+
+    # 2) Dark bokeh interior (Y = 0.05) surrounded by textured noisy midtone ring (Y = 0.45 + noise) -> chroma speckles suppressed.
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    knit = 0.45 + 0.06 * np.sin(xx * 0.9) * np.sin(yy * 0.9)
+    ring_src = np.repeat(np.repeat(knit[None, ..., None], t, axis=0), 3, axis=-1)
+    ring_src += rng.normal(0.0, 0.020, size=ring_src.shape).astype(np.float32)
+    ring_src[:, 36:92, 36:92, :] = 0.05 + rng.normal(0.0, 0.002, size=(t, 56, 56, 3)).astype(np.float32)
+    ring_src = np.clip(ring_src, 0.0, 1.0)
+    dark_crop = np.full((t, h, w, 3), 0.05, dtype=np.float32)
+
+    out_dark, _ = core.restore_crop_window(
+        ring_src, dark_crop, crop_info, mask=mask, color_match="none", grain_match=1.0
+    )
+    dark_ycc = core._rgb_to_ycbcr(out_dark[0, 44:84, 44:84, :])
+    assert float(np.std(dark_ycc[..., 1])) < 0.0005
+    assert float(np.std(dark_ycc[..., 2])) < 0.0005
+
+
+def test_restore_crop_holdout_preserves_foreground_and_avoids_bias():
+    import ths_universal_inpaint.mask_core as core
+
+    t, h, w = 2, 128, 128
+    # Neutral gray background + bright red foreground finger crossing from bottom to center.
+    source = np.full((t, h, w, 3), 0.45, dtype=np.float32)
+    fg = np.zeros((t, h, w), dtype=np.float32)
+    fg[:, 48:128, 52:76] = 1.0
+    source[fg > 0.5] = np.array([0.92, 0.15, 0.12], dtype=np.float32)
+
+    crop = np.full((t, h, w, 3), 0.40, dtype=np.float32)  # slightly darker generated plate
+    mask = _feathered_rect_mask(t, h, w, 24, 96, 24, 104, feather=6)
+    crop_info = core.plan_crop_window(source.shape[:3], None, {"mode": "full"})
+
+    out, applied = core.restore_crop_window(
+        source,
+        crop,
+        crop_info,
+        mask=mask,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        holdout_mask=fg,
+    )
+    fg_pixels = fg > 0.5
+    assert float(np.max(np.abs(out[fg_pixels] - source[fg_pixels]))) == 0.0
+    assert np.all(applied[fg_pixels] == 0.0)
+    # Background aligned to 0.45 gray without red bleed from the foreground occluder.
+    bg_center = out[:, 32:44, 34:48, :].mean(axis=(0, 1, 2))
+    assert abs(float(bg_center[0]) - float(bg_center[1])) < 0.03
+    assert abs(float(bg_center[0]) - 0.45) < 0.02
+
+
+def test_restore_crop_finishing_numpy_fallback(monkeypatch):
+    import ths_universal_inpaint.mask_core as core
+
+    monkeypatch.setattr(core, "cv2", None)
+    t, h, w = 2, 64, 64
+    source = np.full((t, h, w, 3), 0.55, dtype=np.float32)
+    crop = np.full((t, h, w, 3), 0.45, dtype=np.float32)
+    mask = np.zeros((t, h, w), dtype=np.float32)
+    mask[:, 16:48, 16:48] = 1.0
+    crop_info = core.plan_crop_window(source.shape[:3], None, {"mode": "full"})
+
+    out, applied = core.restore_crop_window(
+        source,
+        crop,
+        crop_info,
+        mask=mask,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        detail_match=0.5,
+        grain_match=0.5,
+    )
+    assert float(np.max(np.abs(out[applied == 0.0] - source[applied == 0.0]))) == 0.0
+    assert abs(float(out[:, 24:40, 24:40, :].mean()) - 0.55) < 0.03
+
+
+def test_align_and_composite_anchor_sift_negative_idx_and_fallbacks(monkeypatch):
+    import cv2  # noqa: PLC0415
+    import ths_universal_inpaint.mask_core as core
+
+    rng = np.random.default_rng(123)
+    t, h, w = 3, 256, 256
+    # Asymmetric multi-scale texture + unique local landmarks outside the mask for Lowe ratio test
+    tex = rng.uniform(0.15, 0.85, size=(h, w, 3)).astype(np.float32)
+    tex = 0.65 * core._gaussian_blur(tex, 1.8) + 0.35 * core._gaussian_blur(
+        rng.uniform(0.0, 1.0, (h, w, 3)).astype(np.float32), 4.5
+    )
+    for _ in range(20):
+        y0, x0 = int(rng.integers(10, 220)), int(rng.integers(10, 200))
+        if 70 <= x0 <= 170 and 75 <= y0 <= 180:
+            continue
+        rad = int(rng.integers(8, 20))
+        col = tuple(float(c) for c in rng.uniform(0.05, 0.98, 3))
+        cv2.circle(tex, (x0, y0), rad, col, -1)
+        cv2.rectangle(
+            tex,
+            (max(0, x0 - rad // 2), max(0, y0 - rad // 2)),
+            (min(w - 1, x0 + rad), min(h - 1, y0 + rad)),
+            (1.0 - col[0], col[1], 0.2),
+            2,
+        )
+
+    # Replicate-pad right 24 columns (mimicking THSFramePadToMultiple)
+    tex[:, 232:, :] = tex[:, 231:232, :]
+    base = np.repeat(tex[None], t, axis=0)
+    # Place distinct interior target pattern on frame index -1 (t - 1 = 2)
+    target_f2 = tex.copy()
+    target_f2[84:172, 76:164, :] = np.array([0.22, 0.65, 0.78], dtype=np.float32)
+    mask = _feathered_rect_mask(t, h, w, 80, 176, 72, 168, feather=6)
+
+    # Simulate an image-generator output that was scaled (0.85x width, 0.82x height) and shifted into 240x288
+    mat_fwd = np.array([[0.85, 0.01, 14.0], [-0.01, 0.82, 10.0]], dtype=np.float32)
+    anchor_edited = (
+        cv2.warpAffine(
+            np.clip(target_f2 * 255.0, 0, 255).astype(np.uint8),
+            mat_fwd,
+            (240, 288),
+            flags=cv2.INTER_LANCZOS4,
+            borderMode=cv2.BORDER_REFLECT_101,
+        ).astype(np.float32)
+        / 255.0
+    )
+
+    # Verify exact SIFT alignment geometry recovery & pixel lock outside mask
+    comp_geom, resolved_idx, report = core.align_and_composite_anchor(
+        base,
+        anchor_edited,
+        mask,
+        frame_index=-1,
+        align_mode="auto_sift_affine",
+        color_match="none",
+        blend_mode="alpha",
+        detail_match=0.0,
+        grain_match=0.0,
+    )
+    assert resolved_idx == 2
+    assert report["mode_used"] in ("auto_sift_affine", "auto_sift_similarity")
+    assert report["inliers"] >= 10
+    assert abs(report["sx"] - 1.1765) < 0.03 and abs(report["sy"] - 1.2195) < 0.03
+    assert report["outside_max_diff"] == 0.0
+    outside = mask[2] == 0.0
+    assert float(np.max(np.abs(comp_geom[0][outside] - base[2][outside]))) == 0.0
+    assert float(np.mean(np.abs(comp_geom[0, 96:160, 88:152, :] - target_f2[96:160, 88:152, :]))) < 0.02
+
+    # Also verify harmonic_seam + multiband finishing preserves exact zero diff outside mask
+    comp_harm, idx_h, rep_h = core.align_and_composite_anchor(
+        base,
+        anchor_edited,
+        mask,
+        frame_index=-1,
+        align_mode="auto_sift_affine",
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        detail_match=0.4,
+        grain_match=0.5,
+    )
+    assert idx_h == 2 and rep_h["outside_max_diff"] == 0.0
+    assert float(np.max(np.abs(comp_harm[0][outside] - base[2][outside]))) == 0.0
+
+    # Low-texture blank plate falls back cleanly to resize_only without crashing
+    blank = np.full((2, 64, 64, 3), 0.5, dtype=np.float32)
+    blank_m = _feathered_rect_mask(2, 64, 64, 16, 48, 16, 48, feather=4)
+    comp_fb, idx_fb, rep_fb = core.align_and_composite_anchor(blank, np.full((1, 80, 60, 3), 0.3, dtype=np.float32), blank_m, frame_index=0)
+    assert idx_fb == 0 and rep_fb["mode_used"] == "resize_only" and rep_fb["outside_max_diff"] == 0.0
+
+    # Pure-NumPy fallback when cv2 is None
+    monkeypatch.setattr(core, "cv2", None)
+    comp_np, idx_np, rep_np = core.align_and_composite_anchor(blank, np.full((1, 80, 60, 3), 0.3, dtype=np.float32), blank_m, frame_index=0)
+    assert idx_np == 0 and rep_np["mode_used"] == "resize_only" and rep_np["outside_max_diff"] == 0.0
+
+
+def test_restore_crop_harmonic_seam_no_halo_on_high_contrast_insert():
+    import ths_universal_inpaint.mask_core as core
+
+    h, w = 256, 256
+    floor_rgb = np.array([170.0 / 255.0, 147.0 / 255.0, 108.0 / 255.0], dtype=np.float32)
+    orig = np.broadcast_to(floor_rgb, (1, h, w, 3)).copy()
+    gen = orig.copy()
+    gen[:, 60:200, 100:156] = np.array([30.0 / 255.0, 32.0 / 255.0, 28.0 / 255.0], dtype=np.float32)
+
+    raw_m = np.zeros((1, h, w), dtype=np.float32)
+    raw_m[:, 60:200, 100:156] = 1.0
+    app_m = core.postprocess_mask(raw_m, grow=6, feather=6)
+    crop_info = core.plan_crop_window(app_m.shape, core.mask_extent(app_m), {"mode": "full"})
+
+    for bm in ("alpha", "multiband"):
+        out, applied = core.restore_crop_window(
+            orig,
+            gen,
+            crop_info,
+            mask=app_m,
+            color_match="harmonic_seam",
+            blend_mode=bm,
+            detail_match=0.45,
+            grain_match=0.0,
+        )
+        outside = applied == 0.0
+        assert float(np.max(np.abs(out[outside] - orig[outside]))) == 0.0
+        # Adjacent unmasked-by-object floor pixels inside the dilated feather band must never halo
+        floor_band_r = out[0, 130, 85:100, 0] * 255.0
+        assert float(floor_band_r.max()) < 171.0
+
+    # Genuine +0.06 exposure shift on generated crop still corrects without dark-edge haloing
+    shifted_gen = np.clip(gen + 0.06, 0.0, 1.0)
+    out_shift, applied_shift = core.restore_crop_window(
+        orig,
+        shifted_gen,
+        crop_info,
+        mask=app_m,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        detail_match=0.45,
+        grain_match=0.0,
+    )
+    outside_s = applied_shift == 0.0
+    assert float(np.max(np.abs(out_shift[outside_s] - orig[outside_s]))) == 0.0
+    floor_band_shifted_r = out_shift[0, 130, 85:100, 0]
+    assert abs(float(floor_band_shifted_r.mean()) - float(floor_rgb[0])) < 0.015
+    assert float(floor_band_shifted_r.max()) * 255.0 < 174.0
+
+

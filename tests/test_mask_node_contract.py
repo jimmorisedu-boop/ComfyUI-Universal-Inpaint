@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from ths_universal_inpaint.mask_nodes import (  # noqa: E402
     NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS,
+    THSUniversalAnchorAlignComposite,
     THSUniversalMaskEditor,
     THSUniversalMaskRestoreCrop,
 )
@@ -322,6 +323,12 @@ def test_restore_crop_node_contract_and_mappings():
     assert optional["resize_method"][1]["default"] == "lanczos"
     assert optional["invert_mask"][1]["default"] is False
     assert optional["color_match"][1]["default"] == "none"
+    assert "harmonic_seam" in optional["color_match"][0]
+    assert "lab_ring" in optional["color_match"][0]
+    assert optional["blend_mode"] == (["alpha", "multiband"], {"default": "alpha"})
+    assert optional["detail_match"][1]["default"] == 0.0
+    assert optional["grain_match"][1]["default"] == 0.0
+    assert optional["holdout_mask"][0] == "MASK"
 
     assert THSUniversalMaskRestoreCrop.RETURN_TYPES == ("IMAGE", "MASK")
     assert THSUniversalMaskRestoreCrop.RETURN_NAMES == ("image", "mask")
@@ -577,12 +584,41 @@ def test_restore_crop_pil_fallback_and_validation(monkeypatch):
         restore_crop_window(source, crop, info, resize_method="spline99")
     with pytest.raises(MaskDataError, match="color_match"):
         restore_crop_window(source, crop, info, color_match="histogram")
+    with pytest.raises(MaskDataError, match="blend_mode"):
+        restore_crop_window(source, crop, info, blend_mode="poisson")
+
+
+def test_restore_crop_node_passes_finishing_and_holdout_options(monkeypatch):
+    monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))
+    source = np.full((2, 96, 96, 3), 0.5, dtype=np.float32)
+    crop = np.full((2, 96, 96, 3), 0.42, dtype=np.float32)
+    info = json.dumps(plan_crop_window(source.shape[:3], None, {"mode": "full"}))
+    mask = np.zeros((2, 96, 96), dtype=np.float32)
+    mask[:, 24:72, 24:72] = 1.0
+    holdout = np.zeros((2, 96, 96), dtype=np.float32)
+    holdout[:, 36:60, 36:60] = 1.0
+    source[holdout > 0.5] = 0.9
+
+    restored, applied = THSUniversalMaskRestoreCrop().run(
+        source,
+        crop,
+        info,
+        mask=mask,
+        color_match="harmonic_seam",
+        blend_mode="multiband",
+        detail_match=0.5,
+        grain_match=0.8,
+        holdout_mask=holdout,
+    )
+    assert float(np.max(np.abs(restored[holdout > 0.5] - source[holdout > 0.5]))) == 0.0
+    assert float(np.max(np.abs(restored[applied == 0.0] - source[applied == 0.0]))) == 0.0
 
 
 def test_node_multilayer_meta_frame_preview_and_smart_blocker(monkeypatch):
     import ths_universal_inpaint.mask_sam3_video as sam3_video
 
     _install_execution_blocker(monkeypatch)
+    monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))
     sam3_video.clear_sam3_video_cache()
     source = np.zeros((3, 32, 40, 3), dtype=np.float32)
 
@@ -713,3 +749,33 @@ def test_node_multilayer_meta_frame_preview_and_smart_blocker(monkeypatch):
     disabled_patch_obj = disabled_patch_res["ui"]["universal_mask_frame_patch"][0]
     assert disabled_patch_obj["has_layer_masks"] is True
     assert set(disabled_patch_obj["layer_masks"].keys()) == {"l-static"}
+
+
+def test_anchor_align_composite_node_contract(monkeypatch):
+    monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))
+    assert NODE_CLASS_MAPPINGS["THSUniversalAnchorAlignComposite"] is THSUniversalAnchorAlignComposite
+    assert NODE_DISPLAY_NAME_MAPPINGS["THSUniversalAnchorAlignComposite"] == "DAI Video Anchor Align & Lock"
+
+    schema = THSUniversalAnchorAlignComposite.INPUT_TYPES()
+    assert schema["required"]["base_crop_images"][0] == "IMAGE"
+    assert schema["required"]["anchor_image"][0] == "IMAGE"
+    assert schema["required"]["crop_mask"][0] == "MASK"
+    assert schema["optional"]["frame_index"][0] == "INT"
+    assert schema["optional"]["align_mode"][0] == ["auto_sift_affine", "auto_sift_similarity", "resize_only"]
+    assert THSUniversalAnchorAlignComposite.RETURN_TYPES == ("IMAGE", "INT", "STRING")
+    assert THSUniversalAnchorAlignComposite.RETURN_NAMES == ("aligned_anchor", "resolved_frame_idx", "align_report")
+    assert THSUniversalAnchorAlignComposite.OUTPUT_NODE is False
+
+    base = np.full((4, 64, 64, 3), 0.6, dtype=np.float32)
+    anch = np.full((1, 80, 60, 3), 0.3, dtype=np.float32)
+    mask = np.zeros((4, 64, 64), dtype=np.float32)
+    mask[:, 16:48, 16:48] = 1.0
+
+    aligned, resolved_idx, report_str = THSUniversalAnchorAlignComposite().run(
+        base, anch, mask, frame_index=-1, align_mode="resize_only"
+    )
+    report = json.loads(report_str)
+    assert aligned.shape == (1, 64, 64, 3)
+    assert resolved_idx == 3 and report["resolved_frame_idx"] == 3
+    assert report["outside_max_diff"] == 0.0
+    assert float(np.max(np.abs(aligned[0, :10, :10] - base[3, :10, :10]))) == 0.0

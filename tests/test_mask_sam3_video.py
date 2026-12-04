@@ -12,6 +12,60 @@ import ths_universal_inpaint.mask_core as core  # noqa: E402
 import ths_universal_inpaint.mask_sam3_video as video  # noqa: E402
 
 
+def _install_fake_torch(monkeypatch):
+    try:
+        import torch  # type: ignore
+
+        return torch
+    except ModuleNotFoundError:
+        import types
+
+        class _FakeTensor:
+            def __init__(self, array):
+                self._arr = np.asarray(array)
+
+            @property
+            def shape(self):
+                return self._arr.shape
+
+            @property
+            def dtype(self):
+                return self._arr.dtype
+
+            def to(self, *args, dtype=None, **kwargs):
+                target_dtype = dtype or (args[0] if args and not isinstance(args[0], str) else None)
+                if target_dtype is not None:
+                    return _FakeTensor(self._arr.astype(target_dtype))
+                return self
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+            def __array__(self, dtype=None):
+                return np.asarray(self._arr, dtype=dtype) if dtype is not None else self._arr
+
+            def __getitem__(self, item):
+                val = self._arr[item]
+                return _FakeTensor(val) if isinstance(val, np.ndarray) else val
+
+            def __bool__(self):
+                return bool(self._arr)
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.float32 = np.float32
+        fake_torch.Tensor = _FakeTensor
+        fake_torch.from_numpy = lambda arr: _FakeTensor(arr)
+        fake_torch.zeros = lambda shape, dtype=np.float32: _FakeTensor(np.zeros(shape, dtype=dtype))
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        return fake_torch
+
+
 def _clip(frames=4, height=20, width=30):
     return np.zeros((frames, height, width, 3), dtype=np.float32)
 
@@ -325,6 +379,7 @@ def test_multiframe_objects_and_cross_frame_refinements(monkeypatch):
 
 def test_cross_frame_negative_refinement_with_prior_mask_subtracts_hand(monkeypatch):
     import types
+    _install_fake_torch(monkeypatch)
     import ths_universal_inpaint.mask_sam3 as sam3_mod
 
     images = _clip(frames=4, height=20, width=30)
@@ -385,6 +440,7 @@ def test_cross_frame_negative_refinement_with_prior_mask_subtracts_hand(monkeypa
 
     # 3. Verify _native_track feeds seed2.refinement_masks via add_new_mask on frame 2 (not unconditioned add_new_points).
     monkeypatch.undo()
+    _install_fake_torch(monkeypatch)
     monkeypatch.setattr(video, "_predict_native", fake_predict)
     events_log = []
 
@@ -457,6 +513,7 @@ def test_cross_frame_negative_refinement_with_prior_mask_subtracts_hand(monkeypa
 
 def test_cold_cache_cross_frame_negative_refinement_warms_up_before_add_new_points(monkeypatch):
     import types
+    _install_fake_torch(monkeypatch)
 
     images = _clip(frames=4, height=20, width=30)
     face = np.zeros((20, 30), dtype=bool)
@@ -536,7 +593,7 @@ def test_cold_cache_cross_frame_negative_refinement_warms_up_before_add_new_poin
 
 def test_predict_native_ranks_candidate_excluding_negative_points_above_higher_score(monkeypatch):
     import types
-    import torch
+    torch = _install_fake_torch(monkeypatch)
     import ths_universal_inpaint.mask_sam3 as sam3_mod
 
     image = np.zeros((20, 30, 3), dtype=np.float32)
@@ -585,6 +642,7 @@ def test_predict_native_ranks_candidate_excluding_negative_points_above_higher_s
 
 def test_sam3_track_propagates_seed_and_non_seed_brush_edits_via_add_new_mask(monkeypatch):
     import types
+    _install_fake_torch(monkeypatch)
 
     images = _clip(frames=4, height=20, width=30)
     face = np.zeros((20, 30), dtype=bool)

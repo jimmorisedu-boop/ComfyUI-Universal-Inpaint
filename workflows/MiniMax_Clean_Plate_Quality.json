@@ -1,0 +1,1312 @@
+{
+  "id": "eedef39a-04da-5415-8e67-f40b85f73941",
+  "revision": 1,
+  "last_node_id": 49,
+  "last_link_id": 47,
+  "nodes": [
+    {
+      "id": 10,
+      "type": "LoadVideo",
+      "pos": [
+        30,
+        65
+      ],
+      "size": [
+        440,
+        360
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "REPLACE_WITH_INPUT_VIDEO.mp4",
+        "image"
+      ],
+      "widgets_values_named": {
+        "file": "REPLACE_WITH_INPUT_VIDEO.mp4",
+        "upload": "image"
+      },
+      "title": "01 · Исходное видео (выберите файл)"
+    },
+    {
+      "id": 11,
+      "type": "GetVideoComponents",
+      "pos": [
+        30,
+        500
+      ],
+      "size": [
+        520,
+        260
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "links": [
+            47
+          ]
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "links": [
+            3,
+            46
+          ]
+        },
+        {
+          "name": "bit_depth",
+          "type": "COMBO",
+          "links": []
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "links": []
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "Node name for S&R": "GetVideoComponents"
+      },
+      "widgets_values": [],
+      "title": "02 · Кадры + исходные FPS/звук/цвет"
+    },
+    {
+      "id": 20,
+      "type": "THSUniversalMaskEditor",
+      "pos": [
+        635,
+        65
+      ],
+      "size": [
+        1180,
+        920
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "link": 3,
+          "widget": {
+            "name": "fps"
+          },
+          "shape": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "edit_mask",
+          "type": "MASK",
+          "links": [
+            42
+          ]
+        },
+        {
+          "name": "preview",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "cropped_images",
+          "type": "IMAGE",
+          "links": [
+            31
+          ]
+        },
+        {
+          "name": "cropped_mask",
+          "type": "MASK",
+          "links": [
+            32
+          ]
+        },
+        {
+          "name": "crop_info",
+          "type": "STRING",
+          "links": [
+            11
+          ]
+        },
+        {
+          "name": "original_images",
+          "type": "IMAGE",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSUniversalMaskEditor"
+      },
+      "widgets_values": [
+        "{\"version\":1,\"frames\":{},\"tracking_mode\":\"sam3\",\"crop\":{\"mode\":\"auto\",\"margin\":192,\"multiple\":32}}",
+        "sam3",
+        14,
+        10,
+        0,
+        -1,
+        24.0,
+        false
+      ],
+      "widgets_values_named": {
+        "mask_data": "{\"version\":1,\"frames\":{},\"tracking_mode\":\"sam3\",\"crop\":{\"mode\":\"auto\",\"margin\":192,\"multiple\":32}}",
+        "tracking_mode": "sam3",
+        "grow": 14,
+        "feather": 10,
+        "start_frame": 0,
+        "end_frame": -1,
+        "fps": 24.0,
+        "preview_output": false
+      },
+      "title": "03 · DAI Video Mask Editor · маска + auto-crop ×32"
+    },
+    {
+      "id": 30,
+      "type": "MinimaxModelLoader",
+      "pos": [
+        3275,
+        65
+      ],
+      "size": [
+        420,
+        230
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "scheduler",
+          "type": "COMBO",
+          "widget": {
+            "name": "scheduler"
+          },
+          "link": null
+        },
+        {
+          "name": "torch_dtype",
+          "type": "COMBO",
+          "widget": {
+            "name": "torch_dtype"
+          },
+          "link": null
+        },
+        {
+          "name": "device",
+          "type": "COMBO",
+          "widget": {
+            "name": "device"
+          },
+          "link": null
+        },
+        {
+          "name": "local_files_only",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "local_files_only"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "vae",
+          "type": "VAE",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "transformer",
+          "type": "TRANSFORMER",
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "scheduler",
+          "type": "SCHEDULER",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MinimaxModelLoader"
+      },
+      "widgets_values": [
+        "UniPC",
+        "float16",
+        "auto",
+        true
+      ],
+      "widgets_values_named": {
+        "scheduler": "UniPC",
+        "torch_dtype": "float16",
+        "device": "auto",
+        "local_files_only": true
+      },
+      "title": "04 · MiniMax-Remover · UniPC/fp16/local-only"
+    },
+    {
+      "id": 42,
+      "type": "ThresholdMask",
+      "pos": [
+        2715,
+        220
+      ],
+      "size": [
+        360,
+        150
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": 43
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [
+            44
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ThresholdMask"
+      },
+      "widgets_values": [
+        0.5
+      ],
+      "widgets_values_named": {
+        "threshold": 127
+      },
+      "title": "Бинарная маска удаления"
+    },
+    {
+      "id": 40,
+      "type": "THSH3PadSourceLatentInputs",
+      "pos": [
+        2715,
+        445
+      ],
+      "size": [
+        430,
+        280
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 37
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": 44
+        },
+        {
+          "name": "model_fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "model_fps"
+          },
+          "link": null
+        },
+        {
+          "name": "modulo",
+          "type": "INT",
+          "widget": {
+            "name": "modulo"
+          },
+          "link": null
+        },
+        {
+          "name": "remainder",
+          "type": "INT",
+          "widget": {
+            "name": "remainder"
+          },
+          "link": null
+        },
+        {
+          "name": "silence_sample_rate",
+          "type": "INT",
+          "widget": {
+            "name": "silence_sample_rate"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "padded_images",
+          "type": "IMAGE",
+          "links": [
+            26
+          ]
+        },
+        {
+          "name": "padded_mask",
+          "type": "MASK",
+          "links": [
+            27
+          ]
+        },
+        {
+          "name": "padded_audio",
+          "type": "AUDIO",
+          "links": []
+        },
+        {
+          "name": "original_count",
+          "type": "INT",
+          "links": [
+            28
+          ]
+        },
+        {
+          "name": "added_frames",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "padded_count",
+          "type": "INT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSH3PadSourceLatentInputs"
+      },
+      "widgets_values": [
+        24.0,
+        4,
+        1,
+        48000
+      ],
+      "widgets_values_named": {
+        "model_fps": 24.0,
+        "modulo": 4,
+        "remainder": 1,
+        "silence_sample_rate": 48000
+      },
+      "title": "04b · Temporal pad 4n+1 (repeat last frame only)"
+    },
+    {
+      "id": 31,
+      "type": "MinimaxVideoRemover",
+      "pos": [
+        3275,
+        370
+      ],
+      "size": [
+        500,
+        330
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video_frames",
+          "type": "IMAGE",
+          "link": 26
+        },
+        {
+          "name": "masks",
+          "type": "MASK",
+          "link": 27
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 6
+        },
+        {
+          "name": "transformer",
+          "type": "TRANSFORMER",
+          "link": 7
+        },
+        {
+          "name": "scheduler",
+          "type": "SCHEDULER",
+          "link": 8
+        },
+        {
+          "name": "num_inference_steps",
+          "type": "INT",
+          "widget": {
+            "name": "num_inference_steps"
+          },
+          "link": null
+        },
+        {
+          "name": "mask_dilation_iterations",
+          "type": "INT",
+          "widget": {
+            "name": "mask_dilation_iterations"
+          },
+          "link": null
+        },
+        {
+          "name": "seed",
+          "type": "INT",
+          "widget": {
+            "name": "seed"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video_frames",
+          "type": "IMAGE",
+          "links": [
+            29
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MinimaxVideoRemover"
+      },
+      "widgets_values": [
+        16,
+        4,
+        42
+      ],
+      "widgets_values_named": {
+        "num_inference_steps": 16,
+        "mask_dilation_iterations": 4,
+        "seed": 42
+      },
+      "title": "05 · High-quality clean plate · 16 steps / dilation 4"
+    },
+    {
+      "id": 41,
+      "type": "THSFrameExactTrim",
+      "pos": [
+        3275,
+        775
+      ],
+      "size": [
+        360,
+        190
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 29
+        },
+        {
+          "name": "original_count",
+          "type": "INT",
+          "widget": {
+            "name": "original_count"
+          },
+          "link": 28
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            39
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSFrameExactTrim"
+      },
+      "widgets_values": [],
+      "title": "05a · Exact trim to original frame count"
+    },
+    {
+      "id": 32,
+      "type": "THSUniversalMaskRestoreCrop",
+      "pos": [
+        3860,
+        220
+      ],
+      "size": [
+        420,
+        260
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "original_images",
+          "type": "IMAGE",
+          "link": 9
+        },
+        {
+          "name": "cropped_images",
+          "type": "IMAGE",
+          "link": 41
+        },
+        {
+          "name": "crop_info",
+          "type": "STRING",
+          "link": 11
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "shape": 7,
+          "link": 42
+        },
+        {
+          "name": "holdout_mask",
+          "shape": 7,
+          "type": "MASK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            45
+          ]
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSUniversalMaskRestoreCrop"
+      },
+      "widgets_values": [
+        0,
+        "lanczos",
+        false,
+        "harmonic_seam",
+        "multiband",
+        0.55,
+        1.0
+      ],
+      "widgets_values_named": {
+        "edge_feather": 0,
+        "resize_method": "lanczos",
+        "invert_mask": false,
+        "color_match": "harmonic_seam",
+        "blend_mode": "multiband",
+        "detail_match": 0.55,
+        "grain_match": 1.0
+      },
+      "title": "06 · Restore source canvas · outside mask exact"
+    },
+    {
+      "id": 43,
+      "type": "ImageResizeKJv2",
+      "title": "Кроп очистки · 0,69 Мп",
+      "pos": [
+        1945,
+        65
+      ],
+      "size": [
+        320,
+        315
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 31
+        },
+        {
+          "name": "mask",
+          "shape": 7,
+          "type": "MASK",
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            33
+          ]
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "links": [
+            34
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ImageResizeKJv2"
+      },
+      "widgets_values": [
+        832,
+        832,
+        "bicubic",
+        "total_pixels",
+        "0, 0, 0",
+        "center",
+        1,
+        "cpu"
+      ]
+    },
+    {
+      "id": 44,
+      "type": "THSFramePadToMultiple",
+      "title": "Рабочий RGB · дополнить до ×32",
+      "pos": [
+        2350,
+        65
+      ],
+      "size": [
+        280,
+        90
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 33
+        }
+      ],
+      "outputs": [
+        {
+          "name": "padded_images",
+          "type": "IMAGE",
+          "links": [
+            37
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "pad_info",
+          "type": "THS_FRAME_PAD",
+          "links": [
+            40
+          ],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSFramePadToMultiple"
+      },
+      "widgets_values": [
+        32
+      ]
+    },
+    {
+      "id": 45,
+      "type": "MaskToImage",
+      "title": "Канал маски",
+      "pos": [
+        1945,
+        455
+      ],
+      "size": [
+        200,
+        70
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": 34
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            35
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MaskToImage"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 46,
+      "type": "THSFramePadToMultiple",
+      "title": "Та же рамка для маски",
+      "pos": [
+        2350,
+        230
+      ],
+      "size": [
+        280,
+        90
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 35
+        }
+      ],
+      "outputs": [
+        {
+          "name": "padded_images",
+          "type": "IMAGE",
+          "links": [
+            36
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "pad_info",
+          "type": "THS_FRAME_PAD",
+          "links": [],
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSFramePadToMultiple"
+      },
+      "widgets_values": [
+        32
+      ]
+    },
+    {
+      "id": 47,
+      "type": "ImageToMask",
+      "title": "Маска в координатах H3",
+      "pos": [
+        2715,
+        65
+      ],
+      "size": [
+        220,
+        80
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 36
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": [
+            43
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ImageToMask"
+      },
+      "widgets_values": [
+        "red"
+      ]
+    },
+    {
+      "id": 48,
+      "type": "THSFrameRemovePadding",
+      "title": "Убрать поля до вклейки",
+      "pos": [
+        3860,
+        65
+      ],
+      "size": [
+        290,
+        80
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 39
+        },
+        {
+          "name": "pad_info",
+          "type": "THS_FRAME_PAD",
+          "link": 40
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [
+            41
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "THSFrameRemovePadding"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 49,
+      "type": "VHS_VideoCombine",
+      "title": "Мастер · FFV1 / MKV · исходный звук",
+      "pos": [
+        4365,
+        65
+      ],
+      "size": [
+        405,
+        480
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 45
+        },
+        {
+          "name": "audio",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": 47
+        },
+        {
+          "name": "meta_batch",
+          "shape": 7,
+          "type": "VHS_BatchManager",
+          "link": null
+        },
+        {
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": null
+        },
+        {
+          "name": "frame_rate",
+          "type": "FLOAT",
+          "widget": {
+            "name": "frame_rate"
+          },
+          "link": 46
+        }
+      ],
+      "outputs": [
+        {
+          "name": "Filenames",
+          "type": "VHS_FILENAMES",
+          "links": [],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VHS_VideoCombine"
+      },
+      "widgets_values": {
+        "frame_rate": 24.0,
+        "loop_count": 0,
+        "filename_prefix": "Universal_Inpaint/MiniMax_CleanPlate",
+        "format": "video/ffv1-mkv",
+        "level": "3",
+        "coder": "1",
+        "context": "1",
+        "gop_size": 1,
+        "slices": "4",
+        "slicecrc": "1",
+        "pix_fmt": "rgba64le",
+        "save_metadata": true,
+        "trim_to_audio": false,
+        "pingpong": false,
+        "save_output": true
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      10,
+      0,
+      11,
+      0,
+      "VIDEO"
+    ],
+    [
+      2,
+      11,
+      0,
+      20,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      11,
+      2,
+      20,
+      1,
+      "FLOAT"
+    ],
+    [
+      26,
+      40,
+      0,
+      31,
+      0,
+      "IMAGE"
+    ],
+    [
+      27,
+      40,
+      1,
+      31,
+      1,
+      "MASK"
+    ],
+    [
+      28,
+      40,
+      3,
+      41,
+      1,
+      "INT"
+    ],
+    [
+      29,
+      31,
+      0,
+      41,
+      0,
+      "IMAGE"
+    ],
+    [
+      6,
+      30,
+      0,
+      31,
+      2,
+      "VAE"
+    ],
+    [
+      7,
+      30,
+      1,
+      31,
+      3,
+      "TRANSFORMER"
+    ],
+    [
+      8,
+      30,
+      2,
+      31,
+      4,
+      "SCHEDULER"
+    ],
+    [
+      9,
+      20,
+      5,
+      32,
+      0,
+      "IMAGE"
+    ],
+    [
+      11,
+      20,
+      4,
+      32,
+      2,
+      "STRING"
+    ],
+    [
+      31,
+      20,
+      2,
+      43,
+      0,
+      "IMAGE"
+    ],
+    [
+      32,
+      20,
+      3,
+      43,
+      1,
+      "MASK"
+    ],
+    [
+      33,
+      43,
+      0,
+      44,
+      0,
+      "IMAGE"
+    ],
+    [
+      34,
+      43,
+      3,
+      45,
+      0,
+      "MASK"
+    ],
+    [
+      35,
+      45,
+      0,
+      46,
+      0,
+      "IMAGE"
+    ],
+    [
+      36,
+      46,
+      0,
+      47,
+      0,
+      "IMAGE"
+    ],
+    [
+      37,
+      44,
+      0,
+      40,
+      0,
+      "IMAGE"
+    ],
+    [
+      39,
+      41,
+      0,
+      48,
+      0,
+      "IMAGE"
+    ],
+    [
+      40,
+      44,
+      1,
+      48,
+      1,
+      "THS_FRAME_PAD"
+    ],
+    [
+      41,
+      48,
+      0,
+      32,
+      1,
+      "IMAGE"
+    ],
+    [
+      42,
+      20,
+      0,
+      32,
+      3,
+      "MASK"
+    ],
+    [
+      43,
+      47,
+      0,
+      42,
+      0,
+      "MASK"
+    ],
+    [
+      44,
+      42,
+      0,
+      40,
+      1,
+      "MASK"
+    ],
+    [
+      45,
+      32,
+      0,
+      49,
+      0,
+      "IMAGE"
+    ],
+    [
+      46,
+      11,
+      2,
+      49,
+      4,
+      "FLOAT"
+    ],
+    [
+      47,
+      11,
+      1,
+      49,
+      1,
+      "AUDIO"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "Исходник и маска",
+      "bounding": [
+        0,
+        -10,
+        1848,
+        1040
+      ],
+      "color": "#5b594b",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 2,
+      "title": "Кроп и маска для Remover",
+      "bounding": [
+        1915,
+        -10,
+        1263,
+        780
+      ],
+      "color": "#5b594b",
+      "font_size": 22,
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "Восстановление фона",
+      "bounding": [
+        3245,
+        -10,
+        1558,
+        1020
+      ],
+      "color": "#5b594b",
+      "font_size": 22,
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "VHS_KeepIntermediate": false,
+    "ds": {
+      "scale": 0.65,
+      "offset": [
+        60,
+        65
+      ]
+    }
+  },
+  "version": 0.4
+}

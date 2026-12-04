@@ -35,5 +35,6 @@ temp/
 *.pth
 *.ckpt
 
-# Screenshots prepared for the Video Mask Editor documentation.
+# Screenshots and demo video prepared for documentation.
 !docs/images/*.png
+!docs/videos/*.mp4
