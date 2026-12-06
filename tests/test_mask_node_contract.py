@@ -779,3 +779,84 @@ def test_anchor_align_composite_node_contract(monkeypatch):
     assert resolved_idx == 3 and report["resolved_frame_idx"] == 3
     assert report["outside_max_diff"] == 0.0
     assert float(np.max(np.abs(aligned[0, :10, :10] - base[3, :10, :10]))) == 0.0
+
+
+def test_contour_node_execution_meta_crop_extent_and_sam3_frame_preview(monkeypatch):
+    import base64
+    import io
+    from PIL import Image
+    from ths_universal_inpaint import mask_sam3_video as video
+
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(mask_nodes, "encode_preview_assets", lambda images, masks, **_kw: [])
+    monkeypatch.setattr(mask_nodes, "cache_preview_assets", lambda images, masks, **_kw: (
+        [],
+        {"available": True, "error": None, "session": "contour-test", "frames": len(images)},
+    ))
+    monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))
+    monkeypatch.setattr(mask_nodes, "_preview_tensor", lambda x, m: np.asarray(x, dtype=np.float32))
+
+    source = np.zeros((2, 120, 120, 3), dtype=np.float32)
+    base_doc = {
+        "crop": {"mode": "auto", "margin": 8},
+        "frames": {"0": {"events": [{"type": "rect", "mode": "add", "x": 30 / 120, "y": 30 / 120, "w": 60 / 120, "h": 60 / 120}]}},
+    }
+
+    # Outside contour expands crop_extent past raw box and leaves center hollow
+    out_doc = {**base_doc, "contour": {"enabled": True, "width": 6, "side": "outside"}}
+    out_res = THSUniversalMaskEditor().run(source, out_doc, tracking_mode="static", grow=0, feather=0)
+    out_mask = out_res["result"][0]
+    assert float(out_mask[0, 60, 60]) == 0.0
+    assert float(out_mask[0, 60, 26]) == pytest.approx(1.0)
+    out_meta = out_res["ui"]["universal_mask_meta"][0]
+    assert out_meta["mask_postprocess"] == {
+        "grow": 0,
+        "feather": 0,
+        "contour": {"enabled": True, "width": 6, "side": "outside"},
+    }
+    rx0, ry0, rx1, ry1 = out_meta["raw_crop_extent"]["box"]
+    cx0, cy0, cx1, cy1 = out_meta["crop_extent"]["box"]
+    assert cx0 <= rx0 - 6 and cy0 <= ry0 - 6 and cx1 >= rx1 + 6 and cy1 >= ry1 + 6
+
+    # Inside contour does not expand crop_extent beyond raw box
+    in_doc = {**base_doc, "contour": {"enabled": True, "width": 6, "side": "inside"}}
+    in_res = THSUniversalMaskEditor().run(source, in_doc, tracking_mode="static", grow=0, feather=0)
+    in_meta = in_res["ui"]["universal_mask_meta"][0]
+    assert in_meta["crop_extent"]["box"] == in_meta["raw_crop_extent"]["box"]
+
+    # Disabled contour omits contour key from mask_postprocess
+    off_doc = {**base_doc, "contour": {"enabled": False, "width": 6, "side": "both"}}
+    off_res = THSUniversalMaskEditor().run(source, off_doc, tracking_mode="static", grow=0, feather=0)
+    assert off_res["ui"]["universal_mask_meta"][0]["mask_postprocess"] == {"grow": 0, "feather": 0}
+
+    # SAM3 frame preview applies contour to mask patch while keeping raw_mask solid
+    _install_execution_blocker(monkeypatch)
+    video.clear_sam3_video_cache()
+    native_mask = np.zeros((120, 120), dtype=bool)
+    native_mask[30:90, 30:90] = True
+    monkeypatch.setattr(video, "_predict_native", lambda image, prompt, *, keep_loaded: native_mask)
+    sam3_doc = {
+        "editor_request": mask_nodes.SAM3_FRAME_PREVIEW,
+        "tracking_mode": "sam3",
+        "source": {"frames": 2, "width": 120, "height": 120, "fingerprint": frame_fingerprint(source)},
+        "sam3": {"action": "frame", "frame": 0, "prompt": {"frame": 0, "points": [[0.5, 0.5]], "labels": [1]}},
+        "contour": {"enabled": True, "width": 5, "side": "both"},
+        "frames": {},
+    }
+    sam3_res = THSUniversalMaskEditor().run(source, json.dumps(sam3_doc), tracking_mode="sam3", grow=0, feather=0)
+    patch = sam3_res["ui"]["universal_mask_frame_patch"][0]
+
+    def decode(field_name):
+        payload = base64.b64decode(patch[field_name].split(",", 1)[1])
+        return np.asarray(Image.open(io.BytesIO(payload)))
+
+    raw_img = decode("raw_mask")
+    final_img = decode("mask")
+    assert raw_img[60, 60] > 200
+    assert final_img[60, 60] == 0
+    assert final_img[60, 27] > 200 and final_img[60, 32] > 200
+    assert sam3_res["ui"]["universal_mask_meta"][0]["mask_postprocess"]["contour"] == {
+        "enabled": True,
+        "width": 5,
+        "side": "both",
+    }

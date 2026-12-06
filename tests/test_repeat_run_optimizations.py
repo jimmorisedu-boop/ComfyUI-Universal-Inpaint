@@ -112,3 +112,31 @@ def test_raw_tracking_cache_is_bounded_and_oversized_items_bypass(monkeypatch):
     info = mask_core.raw_tracking_cache_info()
     assert info["entries"] == 0
     assert info["bypasses"] >= 1
+
+
+def test_raw_tracking_cache_reuses_result_when_contour_changes(monkeypatch):
+    images = _clip()
+    mask_core.clear_raw_tracking_cache()
+    calls = []
+    original = mask_core._flow_between
+    monkeypatch.setattr(mask_core, "_flow_between", lambda a, b: (calls.append(1) or original(a, b)))
+
+    first_doc = _document()
+    second_doc = {**_document(), "contour": {"enabled": True, "width": 3, "side": "both"}}
+
+    mask_core.build_mask_sequence(images, first_doc, tracking_mode="optical_flow", grow=0, feather=0)
+    first_calls = len(calls)
+    assert first_calls > 0
+    hits_before = mask_core.raw_tracking_cache_info()["hits"]
+
+    contoured, _p, _a = mask_core.build_mask_sequence(
+        images, second_doc, tracking_mode="optical_flow", grow=0, feather=0
+    )
+    assert len(calls) == first_calls, "toggling contour must reuse raw tracking cache"
+    assert mask_core.raw_tracking_cache_info()["hits"] == hits_before + 1
+
+    mask_core.clear_raw_tracking_cache()
+    uncached, _p2, _a2 = mask_core.build_mask_sequence(
+        images, second_doc, tracking_mode="optical_flow", grow=0, feather=0
+    )
+    np.testing.assert_array_equal(contoured, uncached)

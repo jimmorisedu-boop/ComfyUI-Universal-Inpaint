@@ -1,6 +1,12 @@
 /* global document, window, Image, HTMLElement, IntersectionObserver */
 import { createCropControls } from "./crop_window.js";
-import { createMaskPostprocessor, effectiveCropExtent } from "./mask_postprocess.js";
+import {
+    CONTOUR_DEFAULTS,
+    contourSettingsEqual,
+    createMaskPostprocessor,
+    effectiveCropExtent,
+    normalizeContourSettings,
+} from "./mask_postprocess.js";
 import { previewPrompt } from "./preview_prompt.js";
 import {
     MAX_MASK_LAYERS,
@@ -843,9 +849,22 @@ function addStyles(root, instanceKey = "editor") {
       .ths-mask-editor .ths-mask-mode[hidden] { display: none !important; }
       .ths-mask-editor .ths-mask-mode select { width: 100%; }
       .ths-mask-editor .ths-mask-settings { display: flex; flex-direction: column; gap: 8px; width: 100%; }
-      .ths-mask-editor .ths-mask-setting-row { display: grid; grid-template-columns: 48px minmax(64px, 1fr) 54px auto; align-items: center; gap: 6px; width: 100%; min-width: 0; color: ${COLORS.muted}; font-size: 12px; line-height: 1.4; }
+      .ths-mask-editor .ths-mask-setting-row { display: grid; grid-template-columns: 52px minmax(60px, 1fr) 54px auto; align-items: center; gap: 6px; width: 100%; min-width: 0; color: ${COLORS.muted}; font-size: 12px; line-height: 1.4; }
       .ths-mask-editor .ths-mask-setting-row input[type="range"] { width: 100%; min-width: 0; }
       .ths-mask-editor .ths-mask-setting-row input[type="number"] { width: 54px; min-width: 0; font-variant-numeric: tabular-nums; }
+      .ths-mask-editor .ths-mask-contour { display: flex; flex-direction: column; gap: 7px; padding-top: 8px; border-top: 1px solid color-mix(in oklab, ${COLORS.borderSoft} 60%, transparent); }
+      .ths-mask-editor .ths-mask-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; cursor: pointer; color: ${COLORS.text}; font-size: 12px; font-weight: 500; user-select: none; }
+      .ths-mask-editor .ths-mask-switch { appearance: none; -webkit-appearance: none; position: relative; flex: none; inline-size: 32px; block-size: 18px; margin: 0; border-radius: 999px; border: 1px solid color-mix(in oklab, ${COLORS.border} 78%, transparent); background: ${COLORS.input}; accent-color: ${COLORS.mask}; cursor: pointer; transition: background-color 140ms ease-out, border-color 140ms ease-out, opacity 140ms ease-out; }
+      .ths-mask-editor .ths-mask-switch::before { content: ""; position: absolute; top: 2px; left: 2px; inline-size: 12px; block-size: 12px; border-radius: 50%; background: ${COLORS.muted}; transition: transform 140ms ease-out, background-color 140ms ease-out; }
+      .ths-mask-editor .ths-mask-switch:checked { background: color-mix(in oklab, ${COLORS.mask} 78%, ${COLORS.panel2}); border-color: color-mix(in oklab, ${COLORS.mask} 85%, transparent); }
+      .ths-mask-editor .ths-mask-switch:checked::before { transform: translateX(14px); background: ${COLORS.page}; }
+      .ths-mask-editor .ths-mask-switch:focus-visible { outline: 2px solid ${COLORS.accentStrong}; outline-offset: 2px; }
+      .ths-mask-editor .ths-mask-switch:disabled { opacity: 0.45; cursor: default; }
+      .ths-mask-editor .ths-mask-contour-controls { display: flex; flex-direction: column; gap: 6px; }
+      .ths-mask-editor .ths-mask-contour-controls[hidden] { display: none; }
+      .ths-mask-editor .ths-mask-contour-sides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+      .ths-mask-editor .ths-mask-contour-sides .ths-mask-contour-side { min-height: 24px; min-block-size: 24px; padding: 2px 4px; font-size: 11px; line-height: 1.2; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; }
+      .ths-mask-editor .ths-mask-contour-sides .ths-mask-contour-side[aria-pressed="true"] { background: color-mix(in oklab, ${COLORS.mask} 18%, ${COLORS.panel2}); border-color: color-mix(in oklab, ${COLORS.mask} 60%, transparent); color: ${COLORS.mask}; }
       .ths-mask-editor .ths-tip-wrap { display: block; width: 100%; }
       .ths-mask-editor .ths-tip-wrap > button:disabled { pointer-events: none; }
       .ths-mask-editor .ths-mask-actions { display: flex; flex-direction: column; gap: 8px; }
@@ -1009,10 +1028,15 @@ function addStyles(root, instanceKey = "editor") {
         .ths-mask-editor .ths-mask-button { min-inline-size: 44px; min-block-size: 44px; }
         .ths-mask-editor .ths-mask-viewbar .ths-mask-button { min-block-size: 40px; }
         .ths-mask-editor input[type="range"] { block-size: 40px; }
+        .ths-mask-editor .ths-mask-switch-row { min-block-size: 36px; }
       }
       @media (forced-colors: active) {
         .ths-mask-editor .ths-mask-button { border: 1px solid ButtonBorder; color: ButtonText; background: ButtonFace; }
         .ths-mask-editor .ths-mask-button[aria-pressed="true"] { background: Highlight; color: HighlightText; border-color: Highlight; }
+        .ths-mask-editor .ths-mask-switch { border-color: ButtonBorder; background: ButtonFace; }
+        .ths-mask-editor .ths-mask-switch:checked { background: Highlight; border-color: Highlight; }
+        .ths-mask-editor .ths-mask-switch::before { background: ButtonText; }
+        .ths-mask-editor .ths-mask-switch:checked::before { background: HighlightText; }
         ${scopeSelector} .ths-mask-viewgroup::before { border: 1px solid Highlight; border-block-end: 2px solid Highlight; }
         ${scopeSelector} .ths-mask-tools::before { border-inline-start-color: Highlight; }
         ${scopeSelector} .ths-mask-tooltip-body { background: Canvas; color: CanvasText; border-color: CanvasText; }
@@ -1021,7 +1045,7 @@ function addStyles(root, instanceKey = "editor") {
         .ths-mask-editor :is(button,input,select,summary):focus-visible { outline: 2px solid CanvasText; }
       }
       @media (prefers-reduced-motion: reduce) {
-        .ths-mask-editor button, ${scopeSelector} .ths-mask-tooltip { transition: none; transform: none; }
+        .ths-mask-editor button, .ths-mask-editor .ths-mask-switch, .ths-mask-editor .ths-mask-switch::before, ${scopeSelector} .ths-mask-tooltip { transition: none; transform: none; }
         .ths-mask-editor .ths-mask-dialog, .ths-mask-editor .ths-mask-dialog::backdrop { transition-duration: 0.08s; transform: none; }
       }
     `;
@@ -1218,6 +1242,62 @@ export function createUniversalMaskEditor(node, options = {}) {
         row.append(title, range, input, unit);
         maskSettingsGroup.append(row);
     }
+    const contourBlock = createElement("div", {}, "ths-mask-contour");
+    const contourSwitchRow = document.createElement("label");
+    contourSwitchRow.className = "ths-mask-switch-row";
+    const contourLabelText = document.createElement("span");
+    contourLabelText.textContent = "Кант";
+    const contourToggle = document.createElement("input");
+    contourToggle.type = "checkbox";
+    contourToggle.setAttribute("switch", "");
+    contourToggle.setAttribute("role", "switch");
+    contourToggle.className = "ths-mask-switch";
+    contourToggle.setAttribute("aria-label", "Кант");
+    contourToggle.checked = false;
+    assignTooltipMetadata(contourToggle, "Выделить кант по границе маски.");
+    contourSwitchRow.append(contourLabelText, contourToggle);
+
+    const contourControls = createElement("div", { display: "none" }, "ths-mask-contour-controls");
+    contourControls.hidden = true;
+    const contourWidthRow = createElement("div", {}, "ths-mask-setting-row");
+    const contourWidthTitle = document.createElement("span");
+    contourWidthTitle.textContent = "Ширина";
+    const contourWidthRange = document.createElement("input");
+    contourWidthRange.type = "range"; contourWidthRange.min = "1"; contourWidthRange.max = "256"; contourWidthRange.step = "1";
+    contourWidthRange.value = String(CONTOUR_DEFAULTS.width);
+    contourWidthRange.setAttribute("aria-label", "Ползунок ширины канта");
+    assignTooltipMetadata(contourWidthRange, "Ширина канта, 1–256 пикселей.");
+    syncSliderMetrics(contourWidthRange, `${CONTOUR_DEFAULTS.width} px`);
+    const contourWidthInput = document.createElement("input");
+    contourWidthInput.type = "number"; contourWidthInput.min = "1"; contourWidthInput.max = "256"; contourWidthInput.step = "1";
+    contourWidthInput.value = String(CONTOUR_DEFAULTS.width);
+    contourWidthInput.setAttribute("aria-label", "Ширина канта");
+    assignTooltipMetadata(contourWidthInput, "Ширина канта, 1–256 пикселей.");
+    const contourWidthUnit = createElement("span", { color: COLORS.muted, fontSize: "11px" });
+    contourWidthUnit.textContent = "px";
+    contourWidthRow.append(contourWidthTitle, contourWidthRange, contourWidthInput, contourWidthUnit);
+
+    const contourSideRow = createElement("div", {}, "ths-mask-contour-sides");
+    contourSideRow.setAttribute("role", "group");
+    contourSideRow.setAttribute("aria-label", "Сторона канта");
+    const contourSideButtons = {};
+    for (const [sideValue, sideText, sideLabel, sideTip] of [
+        ["inside", "Внутрь", "Кант внутрь", "Кант от края внутрь объекта"],
+        ["both", "Обе", "Кант в обе стороны", "Кант внутрь и наружу от края маски"],
+        ["outside", "Наружу", "Кант наружу", "Кант от края наружу объекта"],
+    ]) {
+        const sideBtn = button(sideText);
+        sideBtn.className = `${sideBtn.className || ""} ths-mask-contour-side`.trim();
+        sideBtn.setAttribute("data-contour-side", sideValue);
+        sideBtn.setAttribute("aria-label", sideLabel);
+        sideBtn.setAttribute("aria-pressed", String(sideValue === CONTOUR_DEFAULTS.side));
+        assignTooltipMetadata(sideBtn, sideTip);
+        contourSideButtons[sideValue] = sideBtn;
+        contourSideRow.append(sideBtn);
+    }
+    contourControls.append(contourWidthRow, contourSideRow);
+    contourBlock.append(contourSwitchRow, contourControls);
+    maskSettingsGroup.append(contourBlock);
     viewRow.append(maskSettingsGroup);
     const refine = button("Выделять объект");
     assignTooltipMetadata(refine, "Прямоугольник вокруг объекта должен захватить объект и немного окружающего фона; после расчёта уточните кистью или ластиком.");
@@ -1749,8 +1829,8 @@ export function createUniversalMaskEditor(node, options = {}) {
         canvasWrap,
         geometry: () => geometry(),
         getExtent: () => {
-            const { grow, feather } = snapshotMaskSettings();
-            return effectiveCropExtent(state.metadata, grow, feather, state.source);
+            const { grow, feather, contour } = snapshotMaskSettings();
+            return effectiveCropExtent(state.metadata, grow, feather, state.source, contour);
         },
         assignTooltipMetadata,
         setTooltip,
@@ -1795,6 +1875,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             history: [state.historyIndex, state.history.length], keyframes: Object.keys(documentState.frames || {}).length,
             descriptors: state.frameItems.size, previews: state.previews.size, imagesPending: state.imagePending.size,
             tracking: safeMode(node, documentState), grow: number(widgetValue(node, "grow", 0)), feather: number(widgetValue(node, "feather", 0)),
+            contour: snapshotMaskSettings().contour,
             range: [number(widgetValue(node, "start_frame", 0)), number(widgetValue(node, "end_frame", -1), -1)],
             sam3: { frameReady: Boolean(state.sam3.frameReady), trackReady: Boolean(state.sam3.trackReady), frame: state.sam3.frame, direction: state.sam3.direction, computedFrames: state.sam3.computedFrames.length, error: Boolean(state.sam3.error) },
             queueDisabled: Boolean(queue.disabled), previewDisabled: Boolean(prepare.disabled), frameDisabled: Boolean(calculateFrame.disabled), trackDisabled: Boolean(trackVideo.disabled),
@@ -1829,7 +1910,9 @@ export function createUniversalMaskEditor(node, options = {}) {
         const target = event.target?.closest?.("button,input,select,summary") || event.target;
         if (!target || !["BUTTON", "INPUT", "SELECT", "SUMMARY"].includes(target.tagName)) return;
         const control = diagnosticText(target.getAttribute?.("aria-label") || target.title || target.textContent);
-        const value = ["INPUT", "SELECT"].includes(target.tagName) ? diagnosticText(target.value) : undefined;
+        const value = target.tagName === "INPUT" && target.type === "checkbox"
+            ? String(Boolean(target.checked))
+            : ["INPUT", "SELECT"].includes(target.tagName) ? diagnosticText(target.value) : undefined;
         diagnostics.record(`ui.${event.type}`, { control, value, layout: event.type === "click" ? layoutSnapshot() : undefined });
         // Capture post-handler state as well as the state before the click.
         Promise.resolve().then(() => { if (!state.destroyed) diagnostics.record("ui.settled", { control }); });
@@ -2010,6 +2093,10 @@ export function createUniversalMaskEditor(node, options = {}) {
             setTooltip(input, tip);
             if (maskSettingsRanges[name]) setTooltip(maskSettingsRanges[name], tip);
         }
+        setTooltip(contourToggle, `Выделить кант по границе маски. ${hint}`);
+        const widthTip = `Ширина канта, 1–256 пикселей. ${hint}`;
+        setTooltip(contourWidthInput, widthTip);
+        setTooltip(contourWidthRange, widthTip);
     }
 
     function currentLayers() {
@@ -2453,6 +2540,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         setTooltip(restorePrevious, "Восстановить сохранённую маску и настройки. Затем выберите прежний источник видео.");
         refineMethod.disabled = Boolean(state.pendingPreview || state.pendingQueue || modeIsSam3);
         updateMaskSettingTooltips();
+        syncMaskSettingsInputs({ skipInput: typeof document !== "undefined" ? document.activeElement : null });
         toolToolbarController.refresh();
         const queueTip = untrackedSam3 && !modeIsSam3
             ? "Есть неотслеженный слой SAM3 — выберите его и нажмите «Отследить видео»"
@@ -2592,8 +2680,26 @@ export function createUniversalMaskEditor(node, options = {}) {
         return snapshot;
     }
 
+    function contourSideLabel(side) {
+        if (side === "inside") return "внутрь";
+        if (side === "outside") return "наружу";
+        return "в обе стороны";
+    }
+
+    function readContourSettings() {
+        const normalized = normalizeContourSettings(documentState.contour);
+        const rawWidth = Number(documentState.contour?.width);
+        const uiWidth = Number.isFinite(rawWidth) ? clamp(Math.round(rawWidth), 1, 256) : CONTOUR_DEFAULTS.width;
+        return {
+            enabled: normalized.enabled,
+            width: normalized.width === 0 && documentState.contour?.width === 0 ? 0 : uiWidth,
+            side: normalized.side,
+        };
+    }
+
     function snapshotMaskSettings() {
-        return Object.fromEntries(Object.entries(maskSettingsDefaults).map(([name, fallback]) => [name, clamp(Math.round(number(widgetValue(node, name, fallback), fallback)), 0, 256)]));
+        const base = Object.fromEntries(Object.entries(maskSettingsDefaults).map(([name, fallback]) => [name, clamp(Math.round(number(widgetValue(node, name, fallback), fallback)), 0, 256)]));
+        return { ...base, contour: readContourSettings() };
     }
 
     function syncMaskSettingsInputs({ skipInput = null } = {}) {
@@ -2610,13 +2716,35 @@ export function createUniversalMaskEditor(node, options = {}) {
                 syncSliderMetrics(range, `${str} px`);
             }
         }
+        const contour = values.contour;
+        const contourBusy = Boolean(state.pendingPreview || state.pendingQueue || state.mismatchBlocked);
+        contourToggle.checked = Boolean(contour.enabled);
+        contourToggle.setAttribute?.("aria-checked", String(Boolean(contour.enabled)));
+        contourToggle.disabled = contourBusy;
+        contourControls.hidden = !contour.enabled;
+        if (contourControls.style) contourControls.style.display = contour.enabled ? "" : "none";
+        const widthDisplay = String(clamp(Math.round(number(contour.width, CONTOUR_DEFAULTS.width)), 1, 256));
+        if (contourWidthInput !== skipInput) contourWidthInput.value = widthDisplay;
+        contourWidthInput.disabled = contourBusy || !contour.enabled;
+        contourWidthRange.value = widthDisplay;
+        contourWidthRange.disabled = contourBusy || !contour.enabled;
+        syncSliderMetrics(contourWidthRange, `${widthDisplay} px`);
+        for (const [sideValue, btn] of Object.entries(contourSideButtons)) {
+            btn.setAttribute("aria-pressed", String(contour.side === sideValue));
+            btn.disabled = contourBusy || !contour.enabled;
+        }
+    }
+
+    function maskGeometrySnapshot(doc) {
+        if (!doc || typeof doc !== "object") return "";
+        try {
+            const { crop: _ignoredCrop, contour: _ignoredContour, ...maskOnly } = doc;
+            return JSON.stringify(maskOnly);
+        } catch (_) { return ""; }
     }
 
     function documentSignature() {
-        try {
-            const { crop: _ignoredCrop, ...maskOnly } = documentState;
-            return JSON.stringify(maskOnly);
-        } catch (_) { return ""; }
+        return maskGeometrySnapshot(documentState);
     }
 
     function pushHistory(label = "Изменение") {
@@ -2636,7 +2764,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         if (state.mismatchBlocked) { setStatus("Источник не совпадает с сохранённой маской. Сначала примите новый клип или восстановите прежний источник.", "warn"); return false; }
         const entry = state.history[index];
         if (!entry) return false;
-        const documentChanged = JSON.stringify(entry.document) !== JSON.stringify(snapshotDocument());
+        const documentChanged = maskGeometrySnapshot(entry.document) !== maskGeometrySnapshot(snapshotDocument());
         const wasStale = state.previewStale;
         const wasClean = !wasStale && (!state.previewSignature || state.previewSignature === documentSignature());
         const wasSam3 = { ...state.sam3 };
@@ -2646,7 +2774,14 @@ export function createUniversalMaskEditor(node, options = {}) {
         } : null;
         const historyAction = index < state.historyIndex ? "Изменение отменено" : "Изменение повторено";
         const previousActiveType = activeLayer()?.type;
-        if (documentChanged) replaceDocument(documentState, entry.document);
+        if (documentChanged) {
+            replaceDocument(documentState, entry.document);
+        } else if (entry.document && typeof entry.document === "object") {
+            if (entry.document.crop && typeof entry.document.crop === "object") documentState.crop = clone(entry.document.crop);
+            else delete documentState.crop;
+            if (entry.document.contour && typeof entry.document.contour === "object") documentState.contour = clone(entry.document.contour);
+            else delete documentState.contour;
+        }
         for (const [name, value] of Object.entries(entry.settings || {})) {
             if (Object.prototype.hasOwnProperty.call(maskSettingsDefaults, name)) setWidget(node, name, value);
         }
@@ -2773,6 +2908,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         if (payload.anchors) documentState.anchors = clone(payload.anchors);
         delete documentState.keyframes; delete documentState.keys; documentState.tracking_mode = payload.tracking_mode;
         if (documentState.crop && typeof documentState.crop === "object") payload.crop = clone(documentState.crop);
+        if (documentState.contour && typeof documentState.contour === "object") payload.contour = normalizeContourSettings(documentState.contour);
         if (payload.sam3) documentState.sam3 = clone(payload.sam3); else delete documentState.sam3;
         syncActiveLayerToList(documentState, {
             mode: payload.tracking_mode,
@@ -3096,7 +3232,8 @@ export function createUniversalMaskEditor(node, options = {}) {
             const settingsDifferFromServer = Boolean(
                 serverSettings && (
                     currentSettings.grow !== serverSettings.grow ||
-                    currentSettings.feather !== serverSettings.feather
+                    currentSettings.feather !== serverSettings.feather ||
+                    !contourSettingsEqual(currentSettings.contour, serverSettings.contour)
                 )
             );
             let baseline = null;
@@ -3104,6 +3241,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             let replayLocal = false;
             let effGrow = currentSettings.grow;
             let effFeather = currentSettings.feather;
+            let effContour = currentSettings.contour;
             let baselineKind = "none";
 
             const forcedOutline = refinementFailed || state.refinementBusy;
@@ -3145,6 +3283,8 @@ export function createUniversalMaskEditor(node, options = {}) {
                             rawKey: `empty:${state.sourceGeneration}:${state.loadGeneration}:${state.frame}:${visualSig}:${workW}x${workH}`,
                             growPx: 0,
                             featherPx: 0,
+                            contourEnabled: false,
+                            contourWidthPx: 0,
                             maskOnly: state.view === "mask",
                             alpha: number(opacity.value, .38),
                             applyPostprocess: false,
@@ -3270,6 +3410,9 @@ export function createUniversalMaskEditor(node, options = {}) {
                             rawKey,
                             growPx: effGrow * pxScale,
                             featherPx: effFeather * pxScale,
+                            contourEnabled: Boolean(effContour?.enabled),
+                            contourWidthPx: effContour?.enabled ? effContour.width * pxScale : 0,
+                            contourSide: effContour?.side || "both",
                             maskOnly: state.view === "mask",
                             alpha: number(opacity.value, .38),
                             applyPostprocess: true,
@@ -3337,6 +3480,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                     replayLocal = false;
                     effGrow = Math.max(0, currentSettings.grow - (serverSettings?.grow ?? 0));
                     effFeather = Math.max(0, currentSettings.feather - (serverSettings?.feather ?? 0));
+                    effContour = serverSettings?.contour?.enabled ? CONTOUR_DEFAULTS : currentSettings.contour;
                     baselineKind = "maskFallback";
                 }
 
@@ -3384,6 +3528,9 @@ export function createUniversalMaskEditor(node, options = {}) {
                             rawKey,
                             growPx: effGrow * pxScale,
                             featherPx: effFeather * pxScale,
+                            contourEnabled: Boolean(effContour?.enabled),
+                            contourWidthPx: effContour?.enabled ? effContour.width * pxScale : 0,
+                            contourSide: effContour?.side || "both",
                             maskOnly,
                             alpha,
                             applyPostprocess,
@@ -3850,6 +3997,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             ? {
                 grow: clamp(Math.round(number(rawMeta.mask_postprocess.grow, 0)), 0, 256),
                 feather: clamp(Math.round(number(rawMeta.mask_postprocess.feather, 0)), 0, 256),
+                contour: normalizeContourSettings(rawMeta.mask_postprocess.contour),
             }
             : snapshotMaskSettings();
         maskPostprocessor.invalidate();
@@ -4546,6 +4694,105 @@ export function createUniversalMaskEditor(node, options = {}) {
         range?.addEventListener("input", () => previewSetting(range.value, { fromRange: true }));
         range?.addEventListener("change", () => commitSetting(range.value));
     }
+    const applyContourPreview = (nextContour, { skipInput = null } = {}) => {
+        if (state.mismatchBlocked || contourToggle.disabled) return;
+        if (!state.serverMaskSettings) state.serverMaskSettings = snapshotMaskSettings();
+        documentState.contour = normalizeContourSettings(nextContour);
+        syncMaskSettingsInputs({ skipInput });
+        cropControls?.refresh?.();
+        draw();
+    };
+    const commitContourChange = (nextContour, label, statusText) => {
+        if (state.mismatchBlocked) {
+            syncMaskSettingsInputs();
+            setStatus("Источник не совпадает с сохранённой маской. Настройки заблокированы до восстановления.", "warn");
+            return;
+        }
+        if (contourToggle.disabled) return;
+        if (!state.serverMaskSettings) state.serverMaskSettings = snapshotMaskSettings();
+        const normalized = normalizeContourSettings(nextContour);
+        if (normalized.width < 1) normalized.width = CONTOUR_DEFAULTS.width;
+        const committedRaw = state.history[state.historyIndex]?.document?.contour;
+        const committedNorm = committedRaw ? normalizeContourSettings(committedRaw) : CONTOUR_DEFAULTS;
+        if (
+            normalized.enabled === committedNorm.enabled &&
+            normalized.width === (committedNorm.width >= 1 ? committedNorm.width : CONTOUR_DEFAULTS.width) &&
+            normalized.side === committedNorm.side
+        ) {
+            documentState.contour = normalized;
+            syncMaskSettingsInputs();
+            cropControls?.refresh?.();
+            draw();
+            return;
+        }
+        const wasStale = state.previewStale;
+        const wasClean = !wasStale && (!state.previewSignature || state.previewSignature === documentSignature());
+        const wasSam3 = { ...state.sam3 };
+        documentState.contour = normalized;
+        syncMaskSettingsInputs();
+        pushHistory(label);
+        commit({ markDirty: true });
+        if (wasClean) {
+            state.previewStale = false;
+            state.previewSignature = documentSignature();
+        } else {
+            state.previewStale = wasStale;
+        }
+        state.sam3 = wasSam3;
+        updateDirtyIndicator();
+        updateActionAvailability();
+        cropControls?.refresh?.();
+        updateReadouts();
+        draw();
+        setStatus(statusText, wasStale ? "dirty" : "ready");
+    };
+    contourToggle.addEventListener("change", () => {
+        const current = readContourSettings();
+        const enabled = Boolean(contourToggle.checked);
+        const nextWidth = current.width >= 1 ? current.width : CONTOUR_DEFAULTS.width;
+        const next = { enabled, width: nextWidth, side: current.side };
+        const label = enabled ? "Кант: вкл" : "Кант: выкл";
+        const msg = enabled
+            ? `Кант включён (${next.width} px, ${contourSideLabel(next.side)}) — предпросмотр обновлён.`
+            : "Кант выключен — предпросмотр обновлён.";
+        commitContourChange(next, label, msg);
+    });
+    const previewContourWidth = (rawValue, { fromRange = false } = {}) => {
+        if (state.mismatchBlocked || contourWidthInput.disabled) return;
+        if (!fromRange && String(rawValue).trim() === "") return;
+        const parsed = number(rawValue, NaN);
+        if (!Number.isFinite(parsed)) return;
+        const current = readContourSettings();
+        const width = clamp(Math.round(parsed), 1, 256);
+        applyContourPreview({ ...current, width }, { skipInput: fromRange ? null : contourWidthInput });
+    };
+    const commitContourWidth = (rawValue) => {
+        if (!state.mismatchBlocked && contourWidthInput.disabled) return;
+        const current = readContourSettings();
+        const fallback = current.width >= 1 ? current.width : CONTOUR_DEFAULTS.width;
+        const width = String(rawValue).trim() === "" ? fallback : clamp(Math.round(number(rawValue, fallback)), 1, 256);
+        commitContourChange({ ...current, width }, `Ширина канта: ${width} px`, `Ширина канта: ${width} px — предпросмотр обновлён.`);
+    };
+    contourWidthInput.addEventListener("input", () => previewContourWidth(contourWidthInput.value, { fromRange: false }));
+    contourWidthInput.addEventListener("change", () => commitContourWidth(contourWidthInput.value));
+    contourWidthInput.addEventListener("blur", () => commitContourWidth(contourWidthInput.value));
+    contourWidthInput.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key !== "Enter") return;
+        commitContourWidth(contourWidthInput.value);
+        event.preventDefault?.();
+        event.stopPropagation?.();
+    });
+    contourWidthRange.addEventListener("input", () => previewContourWidth(contourWidthRange.value, { fromRange: true }));
+    contourWidthRange.addEventListener("change", () => commitContourWidth(contourWidthRange.value));
+    for (const [sideValue, sideBtn] of Object.entries(contourSideButtons)) {
+        sideBtn.addEventListener("click", () => {
+            if (!state.mismatchBlocked && sideBtn.disabled) return;
+            const current = readContourSettings();
+            const next = { ...current, side: sideValue };
+            commitContourChange(next, `Сторона канта: ${contourSideLabel(sideValue)}`, `Сторона канта: ${contourSideLabel(sideValue)} — предпросмотр обновлён.`);
+        });
+    }
     slider.addEventListener("input", () => setFrame(slider.value));
     direct.addEventListener("change", () => setFrame(number(direct.value, 1) - 1));
     direct.addEventListener("keydown", (event) => {
@@ -4643,7 +4890,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         });
         state.metadataAnchors = []; state.previewStale = true; state.resetBlank = true; state.pendingPreview = null; state.refinementError = ""; state.serverRefinedFrames.clear(); state.serverActiveLayerId = "";
         if (sam3Mode()) { state.sam3.frameReady = false; state.sam3.trackReady = false; state.sam3.seedToken = ""; state.sam3.frameSignature = ""; state.sam3.trackSignature = ""; state.sam3.error = ""; }
-        state.localEdits = true; state.dirty = true; pushHistory("Маска сброшена"); commit({ markDirty: true }); updateReadouts(); draw();
+        state.localEdits = true; state.dirty = true; pushHistory("Маска сброшена"); commit({ markDirty: true }); syncMaskSettingsInputs(); updateReadouts(); draw();
         setStatus("Маска сброшена. Превью источника сохранено; обновите маску перед рисованием.", "dirty");
     });
     function markRangeDirty() {
@@ -5068,6 +5315,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         state.history = [{ document: snapshotDocument(), settings: snapshotMaskSettings(), label: "Новое видео" }];
         state.historyIndex = 0;
         commit({ markDirty: false });
+        syncMaskSettingsInputs();
         cropControls?.refresh?.();
         updateReadouts();
         updateActionAvailability();
@@ -5193,7 +5441,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                 setWidget(node, "end_frame", loadedActive.end_frame ?? -1);
             }
         }
-        state.source = sourceInfo(documentState); state.frameCount = state.source?.frames || state.frameCount || 1; state.anchors = explicitAnchors(documentState); state.metadataAnchors = []; state.frame = clamp(state.frame, 0, Math.max(0, state.frameCount - 1)); modeSelect.value = safeMode(node, documentState); ensureSam3Document(); state.sam3 = { ...state.sam3, frameReady: false, trackReady: false, frame: documentState.sam3?.frame ?? state.sam3.frame, seedToken: String(documentState.sam3?.seed_token || state.sam3.seedToken || ""), direction: sam3Direction(documentState.sam3?.direction || directionSelect.value), computedFrames: [], error: "", sourceKey: currentSourceKey(), frameSignature: "", trackSignature: "", pendingAction: documentState.sam3?.action || "" }; directionSelect.value = state.sam3.direction; syncConfiguredToolState({ resetLegacy: force || modeChanged || maskChanged }); state.widgetSnapshot = snapshot; state.modeSnapshot = String(widgetValue(node, "tracking_mode", "")); state.maskSettingsSnapshot = JSON.stringify(snapshotMaskSettings()); state.serverMaskSettings = null; state.previewSignature = ""; state.previewStale = true; state.resetBlank = false; state.loadGeneration += 1; state.frameItems.clear(); state.previews.clear(); state.imageCache.clear(); state.imagePending.clear(); state.serverRefinedFrames.clear(); state.serverActiveLayerId = ""; maskPostprocessor.invalidate(); state.history = [{ document: snapshotDocument(), settings: snapshotMaskSettings(), label: "Исходное состояние" }]; state.historyIndex = 0; updateRefineControls(); updateReadouts(); updateActionAvailability(); draw(); return true;
+        state.source = sourceInfo(documentState); state.frameCount = state.source?.frames || state.frameCount || 1; state.anchors = explicitAnchors(documentState); state.metadataAnchors = []; state.frame = clamp(state.frame, 0, Math.max(0, state.frameCount - 1)); modeSelect.value = safeMode(node, documentState); ensureSam3Document(); state.sam3 = { ...state.sam3, frameReady: false, trackReady: false, frame: documentState.sam3?.frame ?? state.sam3.frame, seedToken: String(documentState.sam3?.seed_token || state.sam3.seedToken || ""), direction: sam3Direction(documentState.sam3?.direction || directionSelect.value), computedFrames: [], error: "", sourceKey: currentSourceKey(), frameSignature: "", trackSignature: "", pendingAction: documentState.sam3?.action || "" }; directionSelect.value = state.sam3.direction; syncConfiguredToolState({ resetLegacy: force || modeChanged || maskChanged }); syncMaskSettingsInputs(); state.widgetSnapshot = snapshot; state.modeSnapshot = String(widgetValue(node, "tracking_mode", "")); state.maskSettingsSnapshot = JSON.stringify(snapshotMaskSettings()); state.serverMaskSettings = null; state.previewSignature = ""; state.previewStale = true; state.resetBlank = false; state.loadGeneration += 1; state.frameItems.clear(); state.previews.clear(); state.imageCache.clear(); state.imagePending.clear(); state.serverRefinedFrames.clear(); state.serverActiveLayerId = ""; maskPostprocessor.invalidate(); state.history = [{ document: snapshotDocument(), settings: snapshotMaskSettings(), label: "Исходное состояние" }]; state.historyIndex = 0; updateRefineControls(); updateReadouts(); updateActionAvailability(); draw(); return true;
     }
 
     // The frame also resizes when toolbars wrap or details open, without any

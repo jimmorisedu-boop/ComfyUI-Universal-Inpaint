@@ -222,6 +222,16 @@ def _blocked_source_response(
     }
 
 
+def _applied_postprocess(grow: Any, feather: Any, contour_cfg: dict[str, Any] | None) -> dict[str, Any]:
+    settings: dict[str, Any] = {
+        "grow": int(max(0, min(256, int(grow)))),
+        "feather": int(max(0, min(256, int(feather)))),
+    }
+    if contour_cfg and contour_cfg.get("enabled"):
+        settings["contour"] = dict(contour_cfg)
+    return settings
+
+
 def _source_signature(images: np.ndarray, fingerprint: str) -> str:
     count, height, width = map(int, images.shape[:3])
     # Dimensions/count intentionally define the session binding.  The digest
@@ -382,7 +392,8 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
         drawn = drawn_active
         composite_base = base
 
-    mask = postprocess_mask(drawn[None], grow=int(grow), feather=int(feather))[0]
+    contour_cfg = parsed.get("contour")
+    mask = postprocess_mask(drawn[None], grow=int(grow), feather=int(feather), contour=contour_cfg)[0]
     scale = min(1.0, MAX_PREVIEW_SIZE / max(width, height))
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     patch = {
@@ -428,10 +439,7 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
     raw_extent = mask_extent(drawn[None])
     if raw_extent is not None:
         raw_extent = {"box": raw_extent["box"], "frames": [int(frame)]}
-    applied_postprocess = {
-        "grow": int(max(0, min(256, int(grow)))),
-        "feather": int(max(0, min(256, int(feather)))),
-    }
+    applied_postprocess = _applied_postprocess(grow, feather, contour_cfg)
     crop_plan = plan_crop_window((count, height, width), extent, parsed.get("crop"))
     meta = {
         "version": 1,
@@ -635,10 +643,7 @@ class THSUniversalMaskEditor:
         preview = _preview_tensor(source, mask) if preview_output else _execution_blocker(None)
         extent = mask_extent(mask)
         raw_extent = mask_extent(raw_mask)
-        applied_postprocess = {
-            "grow": int(max(0, min(256, int(grow)))),
-            "feather": int(max(0, min(256, int(feather)))),
-        }
+        applied_postprocess = _applied_postprocess(grow, feather, parsed.get("contour"))
         crop_plan = plan_crop_window(mask.shape, extent, parsed.get("crop"))
         crop_x, crop_y, crop_r, crop_b = crop_plan["box"]
         meta = {

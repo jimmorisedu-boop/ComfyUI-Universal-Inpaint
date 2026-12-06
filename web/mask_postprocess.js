@@ -1,6 +1,26 @@
-// Pure-JS real-time Grow (2D Euclidean distance transform) and Feather
-// (edge-clamped separable Gaussian / 3-pass box blur) matching
+// Pure-JS real-time Grow (2D Euclidean distance transform), Contour edge band,
+// and Feather (edge-clamped separable Gaussian / 3-pass box blur) matching
 // mask_core.postprocess_mask() in O(W * H) time.
+
+export const CONTOUR_DEFAULTS = Object.freeze({ enabled: false, width: 8, side: "both" });
+
+export function normalizeContourSettings(raw) {
+    const widthNum = Number(raw?.width);
+    const width = Number.isFinite(widthNum) ? Math.max(0, Math.min(256, Math.round(widthNum))) : CONTOUR_DEFAULTS.width;
+    const side = raw?.side === "outside" || raw?.side === "inside" || raw?.side === "both" ? raw.side : CONTOUR_DEFAULTS.side;
+    return {
+        enabled: Boolean(raw?.enabled),
+        width,
+        side,
+    };
+}
+
+export function contourSettingsEqual(a, b) {
+    const na = normalizeContourSettings(a);
+    const nb = normalizeContourSettings(b);
+    if (!na.enabled && !nb.enabled) return true;
+    return na.enabled === nb.enabled && na.width === nb.width && na.side === nb.side;
+}
 
 function edt1d(f, n, d, v, z) {
     let k = 0;
@@ -27,7 +47,7 @@ function edt1d(f, n, d, v, z) {
     }
 }
 
-export function computeSquaredDistanceField(alpha, width, height) {
+function computeSquaredDistanceFieldCore(alpha, width, height, { invert = false } = {}) {
     const w = Math.max(0, Math.round(Number(width) || 0));
     const h = Math.max(0, Math.round(Number(height) || 0));
     const len = w * h;
@@ -40,6 +60,17 @@ export function computeSquaredDistanceField(alpha, width, height) {
     if (maxVal === 0) return null;
 
     const thr = maxVal >= 128 ? 128 : Math.max(1, Math.floor(maxVal * 0.5));
+    if (invert) {
+        let hasBackground = false;
+        for (let i = 0; i < len; i += 1) {
+            if (alpha[i] < thr) {
+                hasBackground = true;
+                break;
+            }
+        }
+        if (!hasBackground) return null;
+    }
+
     const fillVal = maxVal >= 128 ? 255 : maxVal;
     const inf = (w + h) * (w + h) * 4;
     const maxDim = Math.max(w, h);
@@ -51,7 +82,8 @@ export function computeSquaredDistanceField(alpha, width, height) {
 
     for (let x = 0; x < w; x += 1) {
         for (let y = 0; y < h; y += 1) {
-            f[y] = alpha[y * w + x] >= thr ? 0 : inf;
+            const isSeed = invert ? alpha[y * w + x] < thr : alpha[y * w + x] >= thr;
+            f[y] = isSeed ? 0 : inf;
         }
         edt1d(f, h, d, v, z);
         for (let y = 0; y < h; y += 1) {
@@ -72,7 +104,82 @@ export function computeSquaredDistanceField(alpha, width, height) {
         }
     }
 
-    return { distSq, fillVal };
+    return { distSq, fillVal, thr };
+}
+
+export function computeSquaredDistanceField(alpha, width, height) {
+    return computeSquaredDistanceFieldCore(alpha, width, height, { invert: false });
+}
+
+export function computeInnerSquaredDistanceField(alpha, width, height) {
+    return computeSquaredDistanceFieldCore(alpha, width, height, { invert: true });
+}
+
+export function applyErodeFromInnerDistanceField(alpha, innerDistField, radius, out = new Uint8Array(alpha.length)) {
+    const len = alpha.length;
+    if (!innerDistField || !(radius > 0)) {
+        out.set(alpha);
+        return out;
+    }
+    const r = Number(radius);
+    const r2 = r * r;
+    const outer = r + 1;
+    const outer2 = outer * outer;
+    const { distSq } = innerDistField;
+    for (let i = 0; i < len; i += 1) {
+        const src = alpha[i];
+        if (src === 0) {
+            out[i] = 0;
+            continue;
+        }
+        const d2 = distSq[i];
+        if (d2 <= r2) {
+            out[i] = 0;
+        } else if (d2 < outer2) {
+            out[i] = Math.round(src * (Math.sqrt(d2) - r));
+        } else {
+            out[i] = src;
+        }
+    }
+    return out;
+}
+
+export function applyContourToAlpha(
+    alpha,
+    width,
+    height,
+    { widthPx = 0, side = "both", outDistField = undefined, innerDistField = undefined, outerBuf = null, innerBuf = null, out = null } = {},
+) {
+    const len = width * height;
+    const dst = out && out.length >= len ? out : new Uint8Array(len);
+    if (!alpha || len <= 0) return dst;
+    const wPx = Math.max(0, Number(widthPx) || 0);
+    if (!(wPx > 0)) {
+        dst.fill(0);
+        return dst;
+    }
+    const mode = side === "outside" || side === "inside" || side === "both" ? side : "both";
+    let outerMask = alpha;
+    if (mode !== "inside") {
+        const outField = outDistField !== undefined ? outDistField : computeSquaredDistanceField(alpha, width, height);
+        if (!outField) {
+            dst.fill(0);
+            return dst;
+        }
+        const targetOut = outerBuf && outerBuf.length >= len ? outerBuf : new Uint8Array(len);
+        outerMask = applyGrowFromDistanceField(alpha, outField, wPx, targetOut);
+    }
+    let innerMask = alpha;
+    if (mode !== "outside") {
+        const inField = innerDistField !== undefined ? innerDistField : computeInnerSquaredDistanceField(alpha, width, height);
+        const targetIn = innerBuf && innerBuf.length >= len ? innerBuf : new Uint8Array(len);
+        innerMask = applyErodeFromInnerDistanceField(alpha, inField, wPx, targetIn);
+    }
+    for (let i = 0; i < len; i += 1) {
+        const diff = outerMask[i] - innerMask[i];
+        dst[i] = diff > 0 ? diff : 0;
+    }
+    return dst;
 }
 
 export function applyGrowFromDistanceField(alpha, distField, radius, out = new Uint8Array(alpha.length)) {
@@ -244,37 +351,54 @@ export function applyFeatherBlur(src, width, height, featherRadius, out = new Ui
     return out;
 }
 
-export function postprocessMaskAlpha(alpha, width, height, { growPx = 0, featherPx = 0, distField = null, out = null } = {}) {
+export function postprocessMaskAlpha(
+    alpha,
+    width,
+    height,
+    { growPx = 0, featherPx = 0, contourEnabled = false, contourWidthPx = 0, contourSide = "both", distField = null, out = null } = {},
+) {
     const len = width * height;
     const dst = out && out.length >= len ? out : new Uint8Array(len);
     if (!alpha || len <= 0) return dst;
     const grow = Math.max(0, Number(growPx) || 0);
     const feather = Math.max(0, Number(featherPx) || 0);
-    if (!(grow > 0) && !(feather > 0.05)) {
+    const cWidth = Math.max(0, Number(contourWidthPx) || 0);
+    const cActive = Boolean(contourEnabled && cWidth > 0);
+    if (!(grow > 0) && !cActive && !(feather > 0.05)) {
         dst.set(alpha);
         return dst;
     }
-    let grown = alpha;
+    let stage = alpha;
     if (grow > 0) {
         const field = distField || computeSquaredDistanceField(alpha, width, height);
-        grown = applyGrowFromDistanceField(alpha, field, grow, feather > 0.05 ? new Uint8Array(len) : dst);
+        stage = applyGrowFromDistanceField(alpha, field, grow, cActive || feather > 0.05 ? new Uint8Array(len) : dst);
+    }
+    if (cActive) {
+        stage = applyContourToAlpha(stage, width, height, {
+            widthPx: cWidth,
+            side: contourSide,
+            outDistField: grow > 0 ? undefined : (distField || undefined),
+            out: feather > 0.05 ? new Uint8Array(len) : dst,
+        });
     }
     if (feather > 0.05) {
-        applyFeatherBlur(grown, width, height, feather, dst);
+        applyFeatherBlur(stage, width, height, feather, dst);
     }
     return dst;
 }
 
-export function effectiveCropExtent(meta, grow, feather, source) {
+export function effectiveCropExtent(meta, grow, feather, source, contour = null) {
     const serverSettings = meta?.mask_postprocess;
     const g = Math.max(0, Math.round(Number(grow) || 0));
     const f = Math.max(0, Math.round(Number(feather) || 0));
+    const c = normalizeContourSettings(contour);
     if (
         meta?.crop_extent?.frames?.length &&
         Array.isArray(meta?.crop_extent?.box) &&
         serverSettings &&
         Math.round(Number(serverSettings.grow)) === g &&
-        Math.round(Number(serverSettings.feather)) === f
+        Math.round(Number(serverSettings.feather)) === f &&
+        contourSettingsEqual(c, serverSettings.contour)
     ) {
         return meta.crop_extent;
     }
@@ -282,7 +406,8 @@ export function effectiveCropExtent(meta, grow, feather, source) {
     const width = Math.max(0, Math.round(Number(source?.width) || 0));
     const height = Math.max(0, Math.round(Number(source?.height) || 0));
     if (raw?.frames?.length && Array.isArray(raw.box) && raw.box.length === 4 && width > 0 && height > 0) {
-        const pad = g + f;
+        const contourOutPad = c.enabled && c.width > 0 && c.side !== "inside" ? c.width : 0;
+        const pad = g + contourOutPad + f;
         const [rx0, ry0, rx1, ry1] = raw.box.map((val) => Math.round(Number(val) || 0));
         return {
             frames: raw.frames,
@@ -300,6 +425,9 @@ export function effectiveCropExtent(meta, grow, feather, source) {
 export function createMaskPostprocessor() {
     let rawAlpha = null;
     let grownAlpha = null;
+    let contourAlpha = null;
+    let contourOuterBuf = null;
+    let contourInnerBuf = null;
     let finalAlpha = null;
     let blurScratch = null;
     let blurScratch2 = null;
@@ -309,14 +437,20 @@ export function createMaskPostprocessor() {
     let cachedLen = 0;
     let cachedRawKey = "";
     let cachedGrowKey = "";
+    let cachedContourKey = "";
     let cachedFinalKey = "";
     let distField = null;
+    let grownOutDistField = false;
+    let grownInnerDistField = false;
 
     function ensureBuffers(width, height) {
         const len = width * height;
         if (len !== cachedLen) {
             rawAlpha = new Uint8Array(len);
             grownAlpha = new Uint8Array(len);
+            contourAlpha = new Uint8Array(len);
+            contourOuterBuf = new Uint8Array(len);
+            contourInnerBuf = new Uint8Array(len);
             finalAlpha = new Uint8Array(len);
             blurScratch = new Float32Array(len);
             blurScratch2 = new Float32Array(len);
@@ -330,13 +464,26 @@ export function createMaskPostprocessor() {
     function invalidate() {
         cachedRawKey = "";
         cachedGrowKey = "";
+        cachedContourKey = "";
         cachedFinalKey = "";
         distField = null;
+        grownOutDistField = false;
+        grownInnerDistField = false;
     }
 
     function processImageData(
         imageData,
-        { rawKey = "", growPx = 0, featherPx = 0, maskOnly = false, alpha = 0.38, applyPostprocess = true } = {},
+        {
+            rawKey = "",
+            growPx = 0,
+            featherPx = 0,
+            contourEnabled = false,
+            contourWidthPx = 0,
+            contourSide = "both",
+            maskOnly = false,
+            alpha = 0.38,
+            applyPostprocess = true,
+        } = {},
     ) {
         const pixels = imageData?.data;
         const width = Math.max(0, Math.round(Number(imageData?.width) || 0));
@@ -363,37 +510,78 @@ export function createMaskPostprocessor() {
             cachedWidth = width;
             cachedHeight = height;
             cachedGrowKey = "";
+            cachedContourKey = "";
             cachedFinalKey = "";
             distField = null;
+            grownOutDistField = false;
+            grownInnerDistField = false;
         }
 
         const gPx = Math.max(0, Number(growPx) || 0);
         const fPx = Math.max(0, Number(featherPx) || 0);
+        const cPx = Math.max(0, Number(contourWidthPx) || 0);
+        const cSide = contourSide === "outside" || contourSide === "inside" || contourSide === "both" ? contourSide : "both";
+        const cActive = Boolean(contourEnabled && cPx > 0);
         let outputAlpha = rawAlpha;
 
-        if (applyPostprocess && (gPx > 0 || fPx > 0.05)) {
+        if (applyPostprocess && (gPx > 0 || cActive || fPx > 0.05)) {
             const gKey = key ? `${key}|g:${gPx.toFixed(2)}` : "";
             if (!gKey || gKey !== cachedGrowKey) {
                 if (gPx > 0) {
                     if (!distField) distField = computeSquaredDistanceField(rawAlpha, width, height);
                     applyGrowFromDistanceField(rawAlpha, distField, gPx, grownAlpha);
+                    grownOutDistField = false;
+                    grownInnerDistField = false;
                 } else {
                     grownAlpha.set(rawAlpha);
+                    grownOutDistField = distField || false;
+                    grownInnerDistField = false;
                 }
                 cachedGrowKey = gKey;
+                cachedContourKey = "";
                 cachedFinalKey = "";
             }
 
-            const fKey = gKey ? `${gKey}|f:${fPx.toFixed(2)}` : "";
+            const cKey = gKey ? `${gKey}|c:${cActive ? `${cSide}:${cPx.toFixed(2)}` : "off"}` : "";
+            if (!cKey || cKey !== cachedContourKey) {
+                if (cActive) {
+                    if (cSide !== "inside" && grownOutDistField === false) {
+                        if (gPx === 0) {
+                            if (!distField) distField = computeSquaredDistanceField(rawAlpha, width, height);
+                            grownOutDistField = distField;
+                        } else {
+                            grownOutDistField = computeSquaredDistanceField(grownAlpha, width, height);
+                        }
+                    }
+                    if (cSide !== "outside" && grownInnerDistField === false) {
+                        grownInnerDistField = computeInnerSquaredDistanceField(grownAlpha, width, height);
+                    }
+                    applyContourToAlpha(grownAlpha, width, height, {
+                        widthPx: cPx,
+                        side: cSide,
+                        outDistField: cSide !== "inside" ? grownOutDistField : undefined,
+                        innerDistField: cSide !== "outside" ? grownInnerDistField : undefined,
+                        outerBuf: contourOuterBuf,
+                        innerBuf: contourInnerBuf,
+                        out: contourAlpha,
+                    });
+                } else {
+                    contourAlpha.set(grownAlpha);
+                }
+                cachedContourKey = cKey;
+                cachedFinalKey = "";
+            }
+
+            const fKey = cKey ? `${cKey}|f:${fPx.toFixed(2)}` : "";
             if (!fKey || fKey !== cachedFinalKey) {
                 if (fPx > 0.05) {
-                    applyFeatherBlur(grownAlpha, width, height, fPx, finalAlpha, {
+                    applyFeatherBlur(contourAlpha, width, height, fPx, finalAlpha, {
                         bufA: blurScratch,
                         bufB: blurScratch2,
                         colAcc,
                     });
                 } else {
-                    finalAlpha.set(grownAlpha);
+                    finalAlpha.set(contourAlpha);
                 }
                 cachedFinalKey = fKey;
             }

@@ -409,6 +409,23 @@ def normalize_crop_settings(raw: Any) -> dict[str, Any] | None:
     return result
 
 
+def normalize_contour_settings(raw: Any) -> dict[str, Any] | None:
+    """Validate optional contour-band settings from mask_data['contour']."""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise MaskDataError("mask_data.contour must be an object")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise MaskDataError("mask_data.contour.enabled must be a boolean")
+    width = _crop_int(raw.get("width", 8), "mask_data.contour.width", minimum=0, maximum=256)
+    side = str(raw.get("side", "both"))
+    if side not in {"outside", "inside", "both"}:
+        raise MaskDataError("mask_data.contour.side must be outside, inside, or both")
+    return {"enabled": enabled, "width": width, "side": side}
+
+
 def mask_extent(mask: np.ndarray) -> dict[str, Any] | None:
     """Return half-open pixel bounding box and non-empty frame indices across a mask sequence."""
 
@@ -2137,6 +2154,9 @@ def parse_mask_data(value: Any, frame_count: int | None = None, *, width: int | 
     crop = normalize_crop_settings(raw.get("crop"))
     if crop is not None:
         result["crop"] = crop
+    contour = normalize_contour_settings(raw.get("contour"))
+    if contour is not None:
+        result["contour"] = contour
     return result
 
 
@@ -2560,14 +2580,56 @@ def _hold_masks(images: np.ndarray, anchors: Mapping[int, np.ndarray], start_fra
     return result
 
 
-def postprocess_mask(mask: np.ndarray, grow: int = 0, feather: int = 0) -> np.ndarray:
-    """Grow then feather a ``TxHxW`` mask with bounded integer radii."""
+def _apply_contour_frame(frame: np.ndarray, *, width: int, side: str) -> None:
+    """Extract an edge contour band in-place from a single 2D mask frame."""
+
+    max_val = float(frame.max())
+    if max_val <= 1e-6 or width <= 0:
+        frame.fill(0.0)
+        return
+    thr = 0.5 if max_val >= 0.5 else max(1e-4, max_val * 0.5)
+    fill_val = 1.0 if max_val >= 0.5 else max_val
+    fg = frame >= thr
+    r = float(width)
+
+    if side == "inside":
+        outer_mask = frame
+    elif fg.any():
+        dist_out = cv2.distanceTransform((~fg).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        dilated = np.clip((r + 1.0) - dist_out, 0.0, 1.0) * fill_val
+        outer_mask = np.maximum(frame, dilated)
+    else:
+        outer_mask = frame
+
+    if side == "outside":
+        inner_mask = frame
+    elif (~fg).any():
+        dist_in = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        eroded_keep = np.clip(dist_in - r, 0.0, 1.0)
+        inner_mask = frame * eroded_keep
+    else:
+        inner_mask = frame
+
+    np.subtract(outer_mask, inner_mask, out=frame)
+    np.clip(frame, 0.0, 1.0, out=frame)
+
+
+def postprocess_mask(
+    mask: np.ndarray,
+    grow: int = 0,
+    feather: int = 0,
+    *,
+    contour: Mapping[str, Any] | None = None,
+) -> np.ndarray:
+    """Grow, optionally extract an edge contour band, then feather a ``TxHxW`` mask."""
 
     mask = np.asarray(mask, dtype=np.float32)
     if mask.ndim != 3:
         raise MaskDataError("mask must have shape T x H x W")
     grow = int(max(0, min(256, grow)))
     feather = int(max(0, min(256, feather)))
+    contour_cfg = normalize_contour_settings(contour)
+    contour_active = bool(contour_cfg and contour_cfg["enabled"] and contour_cfg["width"] > 0)
     result = np.empty_like(mask, order="C")
     np.clip(mask, 0.0, 1.0, out=result)
     if cv2 is None:
@@ -2580,6 +2642,12 @@ def postprocess_mask(mask: np.ndarray, grow: int = 0, feather: int = 0) -> np.nd
     for frame in result:
         if kernel is not None:
             cv2.dilate(frame, kernel, dst=frame)
+        if contour_active:
+            _apply_contour_frame(
+                frame,
+                width=int(contour_cfg["width"]),
+                side=str(contour_cfg["side"]),
+            )
         if feather:
             cv2.GaussianBlur(frame, (size, size), sigmaX=max(0.1, feather / 2.0), dst=frame)
     return np.clip(result, 0.0, 1.0, out=result)
@@ -2727,7 +2795,8 @@ def _raw_tracking_cache_key(
 
     # Include function identities so a test/runtime hot-patch of the tracking
     # implementation cannot reuse a result produced by a different engine.
-    document_key = json.dumps(parsed, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    cache_doc = {k: v for k, v in parsed.items() if k not in {"crop", "contour"}}
+    document_key = json.dumps(cache_doc, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
     return (
         "ths-raw-tracking-v1",
         _source_identity(images),
@@ -3109,7 +3178,7 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
             images, parsed, tracking_mode=tracking_mode, start=start, end=end
         )
 
-    mask = postprocess_mask(raw_mask, grow=grow, feather=feather)
+    mask = postprocess_mask(raw_mask, grow=grow, feather=feather, contour=parsed.get("contour"))
     # Tracking already preserves the painted anchors. Apply edge controls to
     # every frame, including anchors, so keyframes cannot produce hard-edge pops.
     outputs: list[Any] = [mask, parsed, anchors]
@@ -3574,7 +3643,7 @@ __all__ = [
     "MAX_RAW_TRACKING_CACHE_ENTRIES", "MAX_RAW_TRACKING_CACHE_BYTES",
     "MAX_RAW_TRACKING_CACHE_ITEM_BYTES", "MAX_RAW_TRACKING_CACHE_SOURCE_BYTES",
     "MaskDataError", "MaskSourceMismatch", "MaskRefinementError",
-    "frame_fingerprint", "optical_flow_available", "normalize_crop_settings", "mask_extent", "plan_crop_window",
+    "frame_fingerprint", "optical_flow_available", "normalize_crop_settings", "normalize_contour_settings", "mask_extent", "plan_crop_window",
     "parse_crop_info", "restore_crop_window", "align_and_composite_anchor",
     "parse_mask_data", "canonical_mask_data", "canonicalize_mask_data",
     "rasterize_events", "refine_rectangle", "propagate_masks", "postprocess_mask",

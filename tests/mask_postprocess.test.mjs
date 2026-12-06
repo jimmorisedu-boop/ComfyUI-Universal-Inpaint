@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 
 import {
+    applyContourToAlpha,
+    applyErodeFromInnerDistanceField,
     applyFeatherBlur,
     applyGrowFromDistanceField,
+    computeInnerSquaredDistanceField,
     computeSquaredDistanceField,
     effectiveCropExtent,
     postprocessMaskAlpha,
@@ -341,6 +344,349 @@ import {
     assert.equal(featherRange.value, "0");
     assert.equal(alphaAt(46, 60), 0);
     assert.equal(editor.state.previewStale, false);
+}
+
+// 6. JS Contour unit tests, edge cases, performance & effectiveCropExtent
+{
+    const W = 80;
+    const H = 80;
+    const square = new Uint8Array(W * H);
+    for (let y = 20; y < 60; y += 1) {
+        for (let x = 20; x < 60; x += 1) {
+            square[y * W + x] = 255;
+        }
+    }
+
+    // outside: only outside mask, hollow center
+    const outOnly = postprocessMaskAlpha(square, W, H, {
+        contourEnabled: true,
+        contourWidthPx: 4,
+        contourSide: "outside",
+    });
+    assert.equal(outOnly[40 * W + 40], 0);
+    assert.equal(outOnly[40 * W + 20], 0);
+    assert.equal(outOnly[40 * W + 19], 255);
+    assert.equal(outOnly[40 * W + 16], 255);
+    assert.equal(outOnly[40 * W + 15], 0);
+
+    // inside: only inside mask, 0 outside, hollow center
+    const inOnly = postprocessMaskAlpha(square, W, H, {
+        contourEnabled: true,
+        contourWidthPx: 4,
+        contourSide: "inside",
+    });
+    assert.equal(inOnly[40 * W + 19], 0);
+    assert.equal(inOnly[40 * W + 20], 255);
+    assert.equal(inOnly[40 * W + 23], 255);
+    assert.equal(inOnly[40 * W + 24], 0);
+    assert.equal(inOnly[40 * W + 40], 0);
+
+    // both: continuous band straddling original edge, hollow center
+    const both = postprocessMaskAlpha(square, W, H, {
+        contourEnabled: true,
+        contourWidthPx: 4,
+        contourSide: "both",
+    });
+    assert.equal(both[40 * W + 15], 0);
+    assert.equal(both[40 * W + 16], 255);
+    assert.equal(both[40 * W + 20], 255);
+    assert.equal(both[40 * W + 23], 255);
+    assert.equal(both[40 * W + 24], 0);
+    assert.equal(both[40 * W + 40], 0);
+
+    // Grow -> Contour -> Feather combined pipeline
+    const piped = postprocessMaskAlpha(square, W, H, {
+        growPx: 3,
+        featherPx: 2,
+        contourEnabled: true,
+        contourWidthPx: 4,
+        contourSide: "outside",
+    });
+    assert.equal(piped[40 * W + 40], 0);
+    assert.ok(piped[40 * W + 16] > 0 && piped[40 * W + 16] < 255);
+    assert.ok(piped[40 * W + 14] > 128);
+
+    // Empty mask, full-frame mask, and border-touching mask
+    const empty = new Uint8Array(40 * 40);
+    assert.equal(computeInnerSquaredDistanceField(empty, 40, 40), null);
+    assert.equal(applyContourToAlpha(empty, 40, 40, { widthPx: 5, side: "both" }).some((v) => v > 0), false);
+
+    const full = new Uint8Array(40 * 40).fill(255);
+    assert.equal(computeInnerSquaredDistanceField(full, 40, 40), null);
+    for (const side of ["outside", "inside", "both"]) {
+        const res = applyContourToAlpha(full, 40, 40, { widthPx: 5, side });
+        assert.equal(res.some((v) => v > 0), false, `full-frame mask produces empty ${side} contour`);
+    }
+
+    const border = new Uint8Array(40 * 40);
+    for (let y = 0; y < 40; y += 1) {
+        for (let x = 0; x < 15; x += 1) {
+            border[y * 40 + x] = 255;
+        }
+    }
+    const borderIn = applyContourToAlpha(border, 40, 40, { widthPx: 4, side: "inside" });
+    assert.equal(borderIn[20 * 40 + 0], 0, "border-touching object has no false contour on image edge");
+    assert.equal(borderIn[20 * 40 + 14], 255);
+
+    // 640x480 cached contour sweep < 15ms
+    const bw = 640;
+    const bh = 480;
+    const big = new Uint8Array(bw * bh);
+    for (let y = 160; y < 320; y += 1) {
+        for (let x = 220; x < 420; x += 1) {
+            big[y * bw + x] = 255;
+        }
+    }
+    const outField = computeSquaredDistanceField(big, bw, bh);
+    const inField = computeInnerSquaredDistanceField(big, bw, bh);
+    const outBuf = new Uint8Array(bw * bh);
+    const inBuf = new Uint8Array(bw * bh);
+    const dstBuf = new Uint8Array(bw * bh);
+    applyContourToAlpha(big, bw, bh, { widthPx: 11, side: "both", outDistField: outField, innerDistField: inField, outerBuf: outBuf, innerBuf: inBuf, out: dstBuf });
+    const t0 = performance.now();
+    applyContourToAlpha(big, bw, bh, { widthPx: 12, side: "both", outDistField: outField, innerDistField: inField, outerBuf: outBuf, innerBuf: inBuf, out: dstBuf });
+    const contourSweepMs = performance.now() - t0;
+    assert.ok(contourSweepMs < 15, `cached 640x480 contour sweep must stay < 15ms, got ${contourSweepMs.toFixed(2)}ms`);
+
+    const eroded = applyErodeFromInnerDistanceField(square, computeInnerSquaredDistanceField(square, W, H), 2);
+    assert.equal(eroded[40 * W + 21], 0);
+    assert.equal(eroded[40 * W + 23], 255);
+
+    // effectiveCropExtent with contour
+    const source = { width: 400, height: 300 };
+    const meta = {
+        crop_extent: { box: [80, 60, 160, 140], frames: [0, 1] },
+        raw_crop_extent: { box: [88, 64, 152, 136], frames: [0, 1] },
+        mask_postprocess: { grow: 8, feather: 4 },
+    };
+    assert.deepEqual(
+        effectiveCropExtent(meta, 8, 4, source, { enabled: true, width: 10, side: "outside" }),
+        { frames: [0, 1], box: [66, 42, 174, 158] },
+    );
+    assert.deepEqual(
+        effectiveCropExtent(meta, 8, 4, source, { enabled: true, width: 10, side: "both" }),
+        { frames: [0, 1], box: [66, 42, 174, 158] },
+    );
+    assert.deepEqual(
+        effectiveCropExtent(meta, 8, 4, source, { enabled: true, width: 10, side: "inside" }),
+        { frames: [0, 1], box: [76, 52, 164, 148] },
+    );
+}
+
+// 7. Full editor live Contour ("Кант") UI, pixel rendering, persistence, Undo & onConfigure reload
+{
+    const { createUniversalMaskEditor } = await import("../web/universal_mask_editor.js");
+
+    const find = (root, predicate) => {
+        if (!root) return null;
+        if (predicate(root)) return root;
+        for (const child of root.children || []) {
+            const hit = find(child, predicate);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    const makeMaskBuffer = (w, h, x0, y0, x1, y1) => {
+        const rgba = new Uint8ClampedArray(w * h * 4);
+        for (let y = y0; y < y1; y += 1) {
+            for (let x = x0; x < x1; x += 1) {
+                const p = (y * w + x) * 4;
+                rgba[p] = 255;
+                rgba[p + 1] = 255;
+                rgba[p + 2] = 255;
+                rgba[p + 3] = 255;
+            }
+        }
+        return { naturalWidth: w, naturalHeight: h, rgba };
+    };
+
+    const W = 120;
+    const H = 120;
+    const widgets = [
+        { name: "mask_data", value: JSON.stringify({ crop: { mode: "auto", margin: 10 }, tracking_mode: "sam3", sam3: { action: "track", frame: 0, direction: "both", seed_token: "tok-c", prompt: { frame: 0, points: [[0.5, 0.5]], labels: [1] } }, frames: {} }), options: {} },
+        { name: "tracking_mode", value: "sam3" },
+        { name: "grow", value: 0, options: {} },
+        { name: "feather", value: 0, options: {} },
+        { name: "start_frame", value: 0 },
+        { name: "end_frame", value: -1 },
+        { name: "fps", value: 24 },
+    ];
+    const node = { id: 88, widgets, graph: { setDirtyCanvas() {} }, addDOMWidget(_n, _t, root) { this.root = root; } };
+    const editor = createUniversalMaskEditor(node, { app: null, api: null });
+
+    const sourceImage = { naturalWidth: W, naturalHeight: H, rgba: new Uint8ClampedArray(W * H * 4) };
+    const rawMaskImage = makeMaskBuffer(W, H, 40, 40, 80, 80);
+    const serverMaskImage = makeMaskBuffer(W, H, 40, 40, 80, 80);
+
+    editor.state.source = { frames: 3, width: W, height: H, fingerprint: "contour-live-fp" };
+    editor.state.frameCount = 3;
+    editor.state.metadata = {
+        crop_extent: { box: [40, 40, 80, 80], frames: [0, 1, 2] },
+        raw_crop_extent: { box: [40, 40, 80, 80], frames: [0, 1, 2] },
+        mask_postprocess: { grow: 0, feather: 0 },
+        sam3: { frame_ready: true, track_ready: true, frame: 0, seed_token: "tok-c", direction: "both" },
+    };
+    editor.state.serverMaskSettings = { grow: 0, feather: 0, contour: { enabled: false, width: 8, side: "both" } };
+    editor.state.sam3.frameReady = true;
+    editor.state.sam3.trackReady = true;
+    editor.state.sam3.frame = 0;
+    editor.state.sam3.seedToken = "tok-c";
+    editor.state.previewStale = false;
+    editor.state.frameItems.set(0, { sourceImage, maskImage: serverMaskImage, rawMaskImage });
+    editor.state.previews.set(0, { sourceImage, maskImage: serverMaskImage, rawMaskImage, lastUsed: 1 });
+    editor.state.previewSignature = JSON.stringify((({ crop: _c, contour: _ct, ...rest }) => rest)(editor.document));
+
+    const contourToggle = find(editor.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Кант");
+    const contourControls = find(editor.root, (el) => String(el.className || "").includes("ths-mask-contour-controls"));
+    const widthRange = find(editor.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Ползунок ширины канта");
+    const widthInput = find(editor.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Ширина канта");
+    const insideBtn = find(editor.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант внутрь");
+    const bothBtn = find(editor.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант в обе стороны");
+    const outsideBtn = find(editor.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант наружу");
+    const maskViewBtn = find(editor.root, (el) => el.tagName === "BUTTON" && el.textContent === "Маска");
+    const undoBtn = find(editor.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Отменить");
+    assert.ok(contourToggle && contourControls && widthRange && widthInput && insideBtn && bothBtn && outsideBtn && maskViewBtn && undoBtn);
+
+    // Initially off & collapsed
+    assert.equal(contourToggle.checked, false);
+    assert.equal(contourControls.hidden, true);
+    assert.equal(JSON.parse(widgets[0].value).contour, undefined, "untouched contour omits key from mask_data");
+
+    const trackedCanvases = [];
+    const origCreate2 = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => {
+        const el = origCreate2(tag);
+        if (String(tag).toLowerCase() === "canvas") trackedCanvases.push(el);
+        return el;
+    };
+    const node2 = {
+        id: 89,
+        widgets: widgets.map((w) => ({ ...w })),
+        graph: { setDirtyCanvas() {} },
+        addDOMWidget(_n, _t, root) { this.root = root; },
+    };
+    const ed2 = createUniversalMaskEditor(node2, { app: null, api: null });
+    globalThis.document.createElement = origCreate2;
+
+    ed2.state.source = { frames: 3, width: W, height: H, fingerprint: "contour-live-fp2" };
+    ed2.state.frameCount = 3;
+    ed2.state.metadata = {
+        crop_extent: { box: [40, 40, 80, 80], frames: [0, 1, 2] },
+        raw_crop_extent: { box: [40, 40, 80, 80], frames: [0, 1, 2] },
+        mask_postprocess: { grow: 0, feather: 0 },
+        sam3: { frame_ready: true, track_ready: true, frame: 0, seed_token: "tok-c", direction: "both" },
+    };
+    ed2.state.serverMaskSettings = { grow: 0, feather: 0, contour: { enabled: false, width: 8, side: "both" } };
+    ed2.state.sam3.frameReady = true;
+    ed2.state.sam3.trackReady = true;
+    ed2.state.sam3.frame = 0;
+    ed2.state.sam3.seedToken = "tok-c";
+    ed2.state.previewStale = false;
+    ed2.state.frameItems.set(0, { sourceImage, maskImage: serverMaskImage, rawMaskImage });
+    ed2.state.previews.set(0, { sourceImage, maskImage: serverMaskImage, rawMaskImage, lastUsed: 1 });
+    ed2.state.previewSignature = JSON.stringify((({ crop: _c, contour: _ct, ...rest }) => rest)(ed2.document));
+
+    const cToggle = find(ed2.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Кант");
+    const cControls = find(ed2.root, (el) => String(el.className || "").includes("ths-mask-contour-controls"));
+    const cRange = find(ed2.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Ползунок ширины канта");
+    const cInput = find(ed2.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Ширина канта");
+    const cIn = find(ed2.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант внутрь");
+    const cBoth = find(ed2.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант в обе стороны");
+    const cOut = find(ed2.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант наружу");
+    const cMaskBtn = find(ed2.root, (el) => el.tagName === "BUTTON" && el.textContent === "Маска");
+    const cUndo = find(ed2.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Отменить");
+
+    cMaskBtn.click();
+    const maskCvs = trackedCanvases[1];
+    const px = (x, y) => maskCvs.context.rgba[(y * W + x) * 4];
+
+    // Before enabling contour: center is 255, outside x=35 is 0
+    assert.equal(px(60, 60), 255);
+    assert.equal(px(35, 60), 0);
+
+    // Toggle "Кант" ON -> default width=8, side="both"
+    cToggle.checked = true;
+    cToggle.dispatchEvent({ type: "change" });
+    assert.equal(cControls.hidden, false);
+    assert.equal(cInput.value, "8");
+    assert.equal(cBoth.attributes["aria-pressed"], "true");
+    assert.equal(ed2.state.previewStale, false);
+    assert.equal(ed2.state.sam3.trackReady, true);
+    assert.equal(px(60, 60), 0, "contour hollows out center");
+    assert.equal(px(35, 60), 255, "outside edge within 8px is active");
+    assert.equal(px(43, 60), 255, "inside edge within 8px is active");
+
+    // Switch side to "Внутрь"
+    cIn.click();
+    assert.equal(cIn.attributes["aria-pressed"], "true");
+    assert.equal(cBoth.attributes["aria-pressed"], "false");
+    assert.equal(px(39, 60), 0, "inside contour has 0 outside object");
+    assert.equal(px(43, 60), 255);
+    assert.equal(px(60, 60), 0);
+
+    // Switch side to "Наружу"
+    cOut.click();
+    assert.equal(cOut.attributes["aria-pressed"], "true");
+    assert.equal(px(35, 60), 255);
+    assert.equal(px(40, 60), 0, "outside contour has 0 inside object");
+
+    // Live drag width to 15 without spamming history or staling preview
+    const histBefore = ed2.state.history.length;
+    cRange.value = "12";
+    cRange.dispatchEvent({ type: "input" });
+    cRange.value = "15";
+    cRange.dispatchEvent({ type: "input" });
+    assert.equal(cInput.value, "15");
+    assert.equal(ed2.state.history.length, histBefore);
+    assert.equal(ed2.state.previewStale, false);
+    assert.equal(px(28, 60), 255, "outside 15px reaches x=28 (40-12)");
+
+    // Commit width 15 -> single history entry & serialized into mask_data
+    cRange.dispatchEvent({ type: "change" });
+    assert.equal(ed2.state.history.length, histBefore + 1);
+    assert.equal(ed2.state.previewStale, false);
+    const saved = JSON.parse(node2.widgets[0].value);
+    assert.deepEqual(saved.contour, { enabled: true, width: 15, side: "outside" });
+
+    // Undo restores width=8 without staling preview or invalidating SAM3
+    cUndo.click();
+    assert.equal(cInput.value, "8");
+    assert.equal(ed2.state.previewStale, false);
+    assert.equal(ed2.state.sam3.trackReady, true);
+    assert.equal(px(28, 60), 0);
+    assert.equal(px(35, 60), 255);
+
+    // Reload via onConfigure restores Contour UI state
+    const reloadedNode = {
+        id: 90,
+        widgets: [
+            { name: "mask_data", value: "{}", options: {} },
+            { name: "tracking_mode", value: "static" },
+            { name: "grow", value: 0 },
+            { name: "feather", value: 0 },
+            { name: "start_frame", value: 0 },
+            { name: "end_frame", value: -1 },
+        ],
+        graph: { setDirtyCanvas() {} },
+        addDOMWidget(_n, _t, root) { this.root = root; },
+        onConfigure(cfg) {
+            this.widgets[0].value = cfg.widgets_values[0];
+        },
+    };
+    const ed3 = createUniversalMaskEditor(reloadedNode, { app: null, api: null });
+    reloadedNode.onConfigure({
+        widgets_values: [
+            JSON.stringify({ version: 1, tracking_mode: "static", contour: { enabled: true, width: 14, side: "inside" }, frames: {} }),
+        ],
+    });
+    const rToggle = find(ed3.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Кант");
+    const rControls = find(ed3.root, (el) => String(el.className || "").includes("ths-mask-contour-controls"));
+    const rInput = find(ed3.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Ширина канта");
+    const rIn = find(ed3.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Кант внутрь");
+    assert.equal(rToggle.checked, true);
+    assert.equal(rControls.hidden, false);
+    assert.equal(rInput.value, "14");
+    assert.equal(rIn.attributes["aria-pressed"], "true");
 }
 
 console.log("mask_postprocess: PASS");

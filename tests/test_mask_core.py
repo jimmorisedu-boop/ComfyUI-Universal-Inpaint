@@ -1067,3 +1067,94 @@ def test_restore_crop_harmonic_seam_no_halo_on_high_contrast_insert():
     assert float(floor_band_shifted_r.max()) * 255.0 < 174.0
 
 
+def test_normalize_contour_settings_validation_and_canonical_serialization():
+    import json
+    import ths_universal_inpaint.mask_core as core
+
+    assert core.normalize_contour_settings(None) is None
+    assert core.normalize_contour_settings({}) == {"enabled": False, "width": 8, "side": "both"}
+    assert core.normalize_contour_settings({"enabled": True, "width": 12, "side": "outside"}) == {
+        "enabled": True,
+        "width": 12,
+        "side": "outside",
+    }
+
+    for bad in (
+        "invalid",
+        {"enabled": "yes"},
+        {"enabled": True, "width": -1},
+        {"enabled": True, "width": 257},
+        {"enabled": True, "width": True},
+        {"enabled": True, "side": "diagonal"},
+    ):
+        with pytest.raises(MaskDataError):
+            core.normalize_contour_settings(bad)
+
+    plain = parse_mask_data({"frames": {"0": {"events": []}}}, 1)
+    assert "contour" not in plain
+    assert "contour" not in json.loads(canonical_mask_data(plain, 1))
+
+    with_contour = parse_mask_data(
+        {"frames": {"0": {"events": []}}, "contour": {"enabled": True, "width": 6, "side": "inside"}},
+        1,
+    )
+    assert with_contour["contour"] == {"enabled": True, "width": 6, "side": "inside"}
+    assert json.loads(canonical_mask_data(with_contour, 1))["contour"] == {
+        "enabled": True,
+        "width": 6,
+        "side": "inside",
+    }
+
+
+def test_postprocess_mask_contour_modes_edge_protection_and_pipeline():
+    import ths_universal_inpaint.mask_core as core
+
+    pytest.importorskip("cv2")
+    base = np.zeros((1, 80, 80), dtype=np.float32)
+    base[0, 20:60, 20:60] = 1.0
+
+    # 1. outside: exclusively outside original mask, hollow interior
+    out_only = core.postprocess_mask(base, grow=0, feather=0, contour={"enabled": True, "width": 4, "side": "outside"})
+    assert float(out_only[0, 20:60, 20:60].max()) == 0.0
+    assert float(out_only[0, 40, 17]) == pytest.approx(1.0)
+    assert float(out_only[0, 40, 16]) == pytest.approx(1.0)
+    assert float(out_only[0, 40, 15]) == 0.0
+
+    # 2. inside: exclusively inside original mask, 0 outside, hollow center
+    in_only = core.postprocess_mask(base, grow=0, feather=0, contour={"enabled": True, "width": 4, "side": "inside"})
+    assert float(in_only[0, :, :20].max()) == 0.0
+    assert float(in_only[0, 40, 20]) == pytest.approx(1.0)
+    assert float(in_only[0, 40, 23]) == pytest.approx(1.0)
+    assert float(in_only[0, 40, 24]) == 0.0
+    assert float(in_only[0, 40, 40]) == 0.0
+
+    # 3. both: spans both inside and outside continuously, hollow center
+    both = core.postprocess_mask(base, grow=0, feather=0, contour={"enabled": True, "width": 4, "side": "both"})
+    assert float(both[0, 40, 16]) == pytest.approx(1.0)
+    assert float(both[0, 40, 20]) == pytest.approx(1.0)
+    assert float(both[0, 40, 23]) == pytest.approx(1.0)
+    assert float(both[0, 40, 15]) == 0.0
+    assert float(both[0, 40, 24]) == 0.0
+    assert float(both[0, 40, 40]) == 0.0
+
+    # 4. Grow -> Contour -> Feather ordering
+    piped = core.postprocess_mask(base, grow=3, feather=2, contour={"enabled": True, "width": 4, "side": "outside"})
+    assert float(piped[0, 40, 40]) == 0.0
+    assert 0.0 < float(piped[0, 40, 17]) < 1.0
+    assert float(piped[0, 40, 15]) > 0.5
+
+    # 5. Edge cases: empty mask, full-frame mask, border-touching mask
+    empty = np.zeros((1, 40, 40), dtype=np.float32)
+    assert float(core.postprocess_mask(empty, contour={"enabled": True, "width": 5, "side": "both"}).max()) == 0.0
+
+    full = np.ones((1, 40, 40), dtype=np.float32)
+    for side in ("outside", "inside", "both"):
+        assert float(core.postprocess_mask(full, contour={"enabled": True, "width": 5, "side": side}).max()) == 0.0
+
+    border = np.zeros((1, 40, 40), dtype=np.float32)
+    border[0, :, :15] = 1.0
+    border_in = core.postprocess_mask(border, grow=0, feather=0, contour={"enabled": True, "width": 4, "side": "inside"})
+    assert float(border_in[0, 20, 0]) == 0.0, "frame border must not produce a fake interior contour stripe"
+    assert float(border_in[0, 20, 14]) == pytest.approx(1.0)
+
+
