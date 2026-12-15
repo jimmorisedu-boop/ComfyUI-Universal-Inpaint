@@ -81,7 +81,8 @@ MAX_OBJECT_TRACK_CACHE_BYTES = 128 * 1024 * 1024
 _SEED_CACHE: "OrderedDict[str, SAM3Seed]" = OrderedDict()
 _RAW_CACHE: "OrderedDict[tuple[Any, ...], tuple[bytes, tuple[int, ...], frozenset[int], dict[str, Any], int]]" = OrderedDict()
 _RAW_BASE_OVERRIDES: "dict[tuple[Any, ...], dict[int, tuple[bytes, tuple[int, ...]]]]" = {}
-_OBJECT_TRACK_CACHE: "OrderedDict[tuple[str, int], tuple[bytes, tuple[int, ...], int]]" = OrderedDict()
+_RAW_PRIMARY_KEYS: "dict[tuple[Any, ...], str]" = {}
+_OBJECT_TRACK_CACHE: "OrderedDict[tuple[str, int, str], tuple[bytes, tuple[int, ...], bool, int]]" = OrderedDict()
 _CACHE_LOCK = threading.RLock()
 _VIDEO_INFERENCE_LOCK = threading.RLock()
 _VIDEO_MODULE: Any | None = None
@@ -101,6 +102,7 @@ def clear_sam3_video_cache() -> None:
         _SEED_CACHE.clear()
         _RAW_CACHE.clear()
         _RAW_BASE_OVERRIDES.clear()
+        _RAW_PRIMARY_KEYS.clear()
         _OBJECT_TRACK_CACHE.clear()
         _REF_MASK_CACHE.clear()
         _RAW_CACHE_BYTES = 0
@@ -193,8 +195,16 @@ def _source_digest(images: np.ndarray, *, normalize: bool = False) -> str:
 def _prompt_digest(prompts: Iterable[Mapping[str, Any]], frame: int) -> str:
     payload = []
     for item in prompts:
-        if isinstance(item.get("points"), (list, tuple)):
+        if all(name in item for name in ("x", "y", "w", "h")):
             entry: dict[str, Any] = {
+                "frame": int(item.get("frame", frame)),
+                "box": [float(item[name]) for name in ("x", "y", "w", "h")],
+            }
+            if isinstance(item.get("points"), (list, tuple)) and item.get("points"):
+                entry["points"] = [[float(point[0]), float(point[1])] for point in item.get("points", [])]
+                entry["labels"] = [int(label) for label in item.get("labels", [])]
+        elif isinstance(item.get("points"), (list, tuple)):
+            entry = {
                 "frame": int(item.get("frame", frame)),
                 "points": [[float(point[0]), float(point[1])] for point in item.get("points", [])],
                 "labels": [int(label) for label in item.get("labels", [])],
@@ -250,8 +260,20 @@ def _prompt_events(parsed: Mapping[str, Any], frame: int) -> list[dict[str, Any]
         refs = prompt.get("refinements")
         clean_refs = [dict(ref) for ref in refs] if isinstance(refs, (list, tuple)) and refs else None
         if all(name in prompt for name in ("x", "y", "w", "h")):
-            item = dict(prompt)
+            item = {
+                key: value
+                for key, value in prompt.items()
+                if key not in ("points", "labels", "refinements")
+            }
             item["frame"] = int(prompt.get("frame", frame))
+            if isinstance(prompt.get("points"), (list, tuple)) and prompt.get("points"):
+                points = prompt.get("points", [])
+                labels = prompt.get("labels", [1] * len(points))
+                if isinstance(labels, (list, tuple)) and len(points) == len(labels):
+                    item["points"] = [[float(point[0]), float(point[1])] for point in points]
+                    item["labels"] = [int(label) for label in labels]
+            if clean_refs:
+                item["refinements"] = clean_refs
             events.append(item)
             explicit_frames.add(int(item["frame"]))
         elif isinstance(prompt.get("points"), (list, tuple)):
@@ -511,21 +533,48 @@ def _has_prompt_on_frame(item: Mapping[str, Any], target_frame: int) -> bool:
 _REF_MASK_CACHE: "OrderedDict[tuple[str, int, int, str], np.ndarray]" = OrderedDict()
 
 
-def _store_object_track_mask(source_digest: str, object_id: int, raw_mask: np.ndarray) -> None:
+def _object_primary_key(item: Mapping[str, Any], default_frame: int = 0) -> str:
+    primary = {k: v for k, v in item.items() if k not in ("object_id", "refinements")}
+    obj_frame = int(primary.get("frame", default_frame))
+    primary["frame"] = obj_frame
+    return _prompt_digest((primary,), obj_frame)
+
+
+def _combined_primary_key(prompts: Iterable[Mapping[str, Any]], default_frame: int = 0) -> str:
+    cleaned = []
+    for item in prompts:
+        primary = {k: v for k, v in item.items() if k not in ("object_id", "refinements")}
+        primary["frame"] = int(primary.get("frame", default_frame))
+        cleaned.append(primary)
+    return _prompt_digest(cleaned, 0)
+
+
+def _store_object_track_mask(
+    source_digest: str,
+    object_id: int,
+    raw_mask: np.ndarray,
+    *,
+    prompt_key: str = "",
+    is_clean: bool = True,
+) -> None:
     global _OBJECT_TRACK_CACHE_BYTES
     payload, shape = _pack_binary_mask(raw_mask)
     item_bytes = len(payload)
     if item_bytes <= 0 or item_bytes > int(MAX_OBJECT_TRACK_CACHE_BYTES):
         return
-    key = (str(source_digest), int(object_id))
+    key = (str(source_digest), int(object_id), str(prompt_key))
     with _CACHE_LOCK:
+        previous = _OBJECT_TRACK_CACHE.get(key)
+        if previous is not None and bool(previous[2]) and not bool(is_clean):
+            # Never clobber an unedited clean prior track with an overlay-dirty track.
+            return
         previous = _OBJECT_TRACK_CACHE.pop(key, None)
         if previous is not None:
             _OBJECT_TRACK_CACHE_BYTES = max(0, _OBJECT_TRACK_CACHE_BYTES - int(previous[-1]))
         while _OBJECT_TRACK_CACHE and _OBJECT_TRACK_CACHE_BYTES + item_bytes > int(MAX_OBJECT_TRACK_CACHE_BYTES):
             _old_key, old_entry = _OBJECT_TRACK_CACHE.popitem(last=False)
             _OBJECT_TRACK_CACHE_BYTES = max(0, _OBJECT_TRACK_CACHE_BYTES - int(old_entry[-1]))
-        _OBJECT_TRACK_CACHE[key] = (payload, shape, item_bytes)
+        _OBJECT_TRACK_CACHE[key] = (payload, shape, bool(is_clean), item_bytes)
         _OBJECT_TRACK_CACHE_BYTES += item_bytes
         _OBJECT_TRACK_CACHE.move_to_end(key)
 
@@ -536,20 +585,29 @@ def _lookup_prior_frame_mask(
     frame: int,
     expected: tuple[int, int],
     *,
+    prompt_key: str = "",
+    combined_prompt_key: str = "",
     allow_combined_fallback: bool = True,
 ) -> np.ndarray | None:
     payload = None
     shape: tuple[int, ...] = ()
     with _CACHE_LOCK:
-        entry = _OBJECT_TRACK_CACHE.get((str(source_digest), int(object_id)))
+        obj_key = (str(source_digest), int(object_id), str(prompt_key))
+        comb_key = (str(source_digest), 0, str(combined_prompt_key or prompt_key))
+        entry = _OBJECT_TRACK_CACHE.get(obj_key)
+        hit_key = obj_key
         if entry is None and allow_combined_fallback:
-            entry = _OBJECT_TRACK_CACHE.get((str(source_digest), 0))
+            entry = _OBJECT_TRACK_CACHE.get(comb_key)
+            hit_key = comb_key
         if entry is not None:
-            _OBJECT_TRACK_CACHE.move_to_end((str(source_digest), int(object_id) if (str(source_digest), int(object_id)) in _OBJECT_TRACK_CACHE else 0))
-            payload, shape, _ = entry
+            _OBJECT_TRACK_CACHE.move_to_end(hit_key)
+            payload, shape, _is_clean, _bytes = entry
         elif allow_combined_fallback:
+            target_comb = str(combined_prompt_key or prompt_key)
             for key in reversed(list(_RAW_CACHE.keys())):
-                if len(key) >= 1 and key[0] == source_digest:
+                if len(key) >= 3 and key[0] == source_digest and key[2] == "":
+                    if target_comb and _RAW_PRIMARY_KEYS.get(key) not in (None, target_comb):
+                        continue
                     raw_payload, raw_shape, _anchors, _meta, _bytes = _RAW_CACHE[key]
                     payload, shape = raw_payload, raw_shape
                     break
@@ -737,7 +795,7 @@ def calculate_frame(
     selected_prompts = prompts if parsed.get("sam3", {}).get("objects") else prompts[:1]
     matching = [item for item in selected_prompts if int(item.get("frame", frame)) == frame]
     primary_event = matching[0] if matching else selected_prompts[0]
-    box = _normal_box(primary_event) if not isinstance(primary_event.get("points"), (list, tuple)) else (0.0, 0.0, 1.0, 1.0)
+    box = _normal_box(primary_event) if all(name in primary_event for name in ("x", "y", "w", "h")) else (0.0, 0.0, 1.0, 1.0)
     object_frames_expected = [int(item.get("frame", frame)) for item in selected_prompts]
     for obj_frame in object_frames_expected:
         if not 0 <= obj_frame < images.shape[0]:
@@ -749,6 +807,7 @@ def calculate_frame(
     ]
     source_digest = _source_digest(images, normalize=interactive)
     prompt_digest = _prompt_digest(prompts, frame)
+    combined_primary_key = _combined_primary_key(selected_prompts, frame)
     cache_identity = (source_digest, int(frame), prompt_digest, box)
     has_only_unresolved_shape = bool(
         refinements_on_frame
@@ -764,6 +823,8 @@ def calculate_frame(
                         int(item.get("object_id", idx + 1)),
                         frame,
                         tuple(int(value) for value in images[frame].shape[:2]),
+                        prompt_key=_object_primary_key(item, frame),
+                        combined_prompt_key=combined_primary_key,
                         allow_combined_fallback=(len(selected_prompts) == 1),
                     )
                     is not None
@@ -851,6 +912,8 @@ def calculate_frame(
                     object_id,
                     frame,
                     expected,
+                    prompt_key=_object_primary_key(item, frame),
+                    combined_prompt_key=combined_primary_key,
                     allow_combined_fallback=(len(selected_prompts) == 1),
                 )
                 if prior_mask is not None:
@@ -888,7 +951,14 @@ def calculate_frame(
                 other_id = int(item.get("object_id", index))
                 if other_id in refined_on_frame_objects or int(item.get("frame", frame)) == frame:
                     continue
-                other_mask = _lookup_prior_frame_mask(source_digest, other_id, frame, expected, allow_combined_fallback=False)
+                other_mask = _lookup_prior_frame_mask(
+                    source_digest,
+                    other_id,
+                    frame,
+                    expected,
+                    prompt_key=_object_primary_key(item, frame),
+                    allow_combined_fallback=False,
+                )
                 if other_mask is not None and other_mask.shape == expected and bool(other_mask.any()):
                     np.logical_or(mask, other_mask, out=mask)
         _throw_interrupted()
@@ -1053,6 +1123,7 @@ def _native_track(
     object_masks_out: dict[int, dict[int, np.ndarray]] | None = None,
     frame_overlays: Mapping[int, list[dict[str, Any]]] | None = None,
     pre_overlay_bases_out: dict[int, np.ndarray] | None = None,
+    warmup_object_masks_out: dict[int, dict[int, np.ndarray]] | None = None,
 ) -> dict[int, np.ndarray]:
     """Propagate selected objects independently and union them per frame."""
 
@@ -1082,7 +1153,12 @@ def _native_track(
             if not 0 <= item_frame < video_state.num_frames:
                 continue
             object_id = int(item.get("object_id", seed.object_id))
-            if isinstance(item.get("points"), (list, tuple)):
+            if all(name in item for name in ("x", "y", "w", "h")):
+                x, y, w, h = _normal_box(item)
+                video_state = video_state.with_prompt(
+                    video_prompt_cls.create_box(item_frame, object_id, [x, y, x + w, y + h], is_positive=True)
+                )
+            elif isinstance(item.get("points"), (list, tuple)):
                 video_state = video_state.with_prompt(
                     video_prompt_cls.create_point(
                         item_frame,
@@ -1179,17 +1255,26 @@ def _native_track(
                         point_refs.append((object_id, r_frame, ref))
             cold_overlay_frames: list[int] = []
             warm_overlay_frames: list[int] = []
+            combined_primary_key = _combined_primary_key(prompts, seed.frame)
+            obj_prompt_keys = {
+                int(item.get("object_id", idx)): _object_primary_key(item, seed.frame)
+                for idx, item in enumerate(prompts, start=1)
+            }
             for o_frame, o_events in sorted((frame_overlays or {}).items()):
                 o_frame_i = int(o_frame)
                 if not (int(start) <= o_frame_i <= int(end)) or not o_events:
                     continue
                 prior_map: dict[int, np.ndarray] = {}
                 for oid in object_ids:
+                    idx_0 = int(oid) - 1
+                    fallback_key = seed.objects[idx_0][0] if 0 <= idx_0 < len(seed.objects) else ""
                     prior_m = _lookup_prior_frame_mask(
                         seed.source_digest,
                         oid,
                         o_frame_i,
                         shape,
+                        prompt_key=obj_prompt_keys.get(int(oid), fallback_key),
+                        combined_prompt_key=combined_primary_key,
                         allow_combined_fallback=(len(seeds) == 1),
                     )
                     if prior_m is not None:
@@ -1275,10 +1360,12 @@ def _native_track(
                         }
                         for response in model.handle_stream_request(warmup_request):
                             _throw_interrupted()
-                            if not cold_overlay_set:
-                                continue
                             w_idx = response.get("frame_index", response.get("frame_idx"))
-                            if w_idx is None or int(w_idx) not in cold_overlay_set:
+                            if w_idx is None:
+                                continue
+                            w_idx_i = int(w_idx)
+                            need_capture = (w_idx_i in cold_overlay_set) or (warmup_object_masks_out is not None and int(start) <= w_idx_i <= int(end))
+                            if not need_capture:
                                 continue
                             w_outputs = response.get("outputs", response)
                             if not isinstance(w_outputs, Mapping):
@@ -1286,7 +1373,10 @@ def _native_track(
                             for oid in object_ids:
                                 oid_m = _select_object_mask(w_outputs, oid, shape)
                                 if oid_m is not None:
-                                    warmup_obj_masks.setdefault(int(w_idx), {})[oid] = oid_m
+                                    if w_idx_i in cold_overlay_set:
+                                        warmup_obj_masks.setdefault(w_idx_i, {})[oid] = oid_m
+                                    if warmup_object_masks_out is not None and int(start) <= w_idx_i <= int(end):
+                                        warmup_object_masks_out.setdefault(int(oid), {})[w_idx_i] = oid_m
                 add_new_points = getattr(tracker, "add_new_points", None)
                 refined_states = {}
                 for object_id, r_frame, ref in point_refs:
@@ -1503,6 +1593,7 @@ def track_video(
         raw[effective_seed.frame] = np.asarray(effective_seed.mask, dtype=np.float32)
         object_masks_out: dict[int, dict[int, np.ndarray]] = {}
         pre_overlay_bases_out: dict[int, np.ndarray] = {}
+        warmup_object_masks_out: dict[int, dict[int, np.ndarray]] = {}
         has_any_seed_fg = bool(np.asarray(effective_seed.mask).any()) or any(
             bool(np.asarray(obj_m).any()) for _, obj_m in effective_seed.objects
         )
@@ -1524,6 +1615,8 @@ def track_video(
                     extra_kwargs["frame_overlays"] = non_seed_overlays
                 if non_seed_overlays and (accepts_var_kw or "pre_overlay_bases_out" in track_params):
                     extra_kwargs["pre_overlay_bases_out"] = pre_overlay_bases_out
+                if non_seed_overlays and (accepts_var_kw or "warmup_object_masks_out" in track_params):
+                    extra_kwargs["warmup_object_masks_out"] = warmup_object_masks_out
                 native = _native_track(
                     images,
                     prompts,
@@ -1618,12 +1711,18 @@ def track_video(
                 "cache_hit": False,
                 "cache_stored": False}
         meta.update(sam3_video_cache_info())
+        combined_primary_key = _combined_primary_key(prompts, seed.frame)
+        obj_prompt_keys = {
+            int(item.get("object_id", idx)): _object_primary_key(item, seed.frame)
+            for idx, item in enumerate(prompts, start=1)
+        }
         with _CACHE_LOCK:
             payload, shape = _pack_binary_mask(raw)
             item_bytes = len(payload)
             if item_bytes <= int(MAX_RAW_CACHE_ITEM_BYTES) and item_bytes <= int(MAX_RAW_CACHE_BYTES):
                 previous = _RAW_CACHE.pop(cache_key, None)
                 _RAW_BASE_OVERRIDES.pop(cache_key, None)
+                _RAW_PRIMARY_KEYS.pop(cache_key, None)
                 if previous is not None:
                     _RAW_CACHE_BYTES = max(0, _RAW_CACHE_BYTES - int(previous[-1]))
                 while _RAW_CACHE and (
@@ -1632,6 +1731,7 @@ def track_video(
                 ):
                     _old_key, old_entry = _RAW_CACHE.popitem(last=False)
                     _RAW_BASE_OVERRIDES.pop(_old_key, None)
+                    _RAW_PRIMARY_KEYS.pop(_old_key, None)
                     _RAW_CACHE_BYTES = max(0, _RAW_CACHE_BYTES - int(old_entry[-1]))
                 if _RAW_CACHE_BYTES + item_bytes <= int(MAX_RAW_CACHE_BYTES):
                     _RAW_CACHE[cache_key] = (payload, shape, anchors, dict(meta), item_bytes)
@@ -1640,35 +1740,181 @@ def track_video(
                     meta["cache_stored"] = True
                     meta.update(sam3_video_cache_info())
                     _RAW_CACHE[cache_key] = (payload, shape, anchors, dict(meta), item_bytes)
+                    _RAW_PRIMARY_KEYS[cache_key] = combined_primary_key
                     if pre_overlay_bases_out:
                         _RAW_BASE_OVERRIDES[cache_key] = {
                             int(f_idx): _pack_binary_mask(base_mask)
                             for f_idx, base_mask in pre_overlay_bases_out.items()
                             if start <= int(f_idx) <= end
                         }
-        _store_object_track_mask(source_digest, 0, raw)
-        if object_masks_out:
-            for oid, frame_dict in object_masks_out.items():
-                obj_arr = np.zeros(images.shape[:3], dtype=np.float32)
-                for idx, val in frame_dict.items():
-                    i = int(idx)
-                    if start <= i <= end:
-                        arr_v = np.asarray(val, dtype=np.float32)
-                        if arr_v.shape != obj_arr.shape[1:]:
-                            arr_v = _resize_mask(arr_v, obj_arr.shape[1:])
-                        obj_arr[i] = np.clip(arr_v, 0.0, 1.0)
-                idx_0 = int(oid) - 1
-                if 0 <= idx_0 < len(effective_seed.objects):
-                    o_frame = int(effective_seed.object_frames[idx_0]) if idx_0 < len(effective_seed.object_frames) else int(effective_seed.frame)
-                    if start <= o_frame <= end and o_frame not in frame_dict:
-                        obj_arr[o_frame] = np.maximum(obj_arr[o_frame], np.asarray(effective_seed.objects[idx_0][1], dtype=np.float32))
-                for r_oid, r_frame, r_mask in getattr(effective_seed, "refinement_masks", ()):
-                    if int(r_oid) == int(oid) and start <= int(r_frame) <= end and int(r_frame) not in frame_dict:
-                        obj_arr[int(r_frame)] = np.maximum(obj_arr[int(r_frame)], np.asarray(r_mask, dtype=np.float32))
-                _store_object_track_mask(source_digest, int(oid), obj_arr)
-        elif len(prompts) <= 1:
-            _store_object_track_mask(source_digest, 1, raw)
+
+        def _obj_cache_key(oid_val: int) -> str:
+            idx_0 = int(oid_val) - 1
+            fallback = seed.objects[idx_0][0] if 0 <= idx_0 < len(seed.objects) else ""
+            return obj_prompt_keys.get(int(oid_val), fallback)
+
+        def _build_object_track_array(
+            oid_val: int,
+            frame_dict: Mapping[int, np.ndarray],
+            *,
+            overwrite_seed: bool = False,
+            restore_seed_frames: set[int] | None = None,
+            restore_bases: Mapping[int, np.ndarray] | None = None,
+        ) -> np.ndarray:
+            obj_arr = np.zeros(images.shape[:3], dtype=np.float32)
+            for idx, val in frame_dict.items():
+                i = int(idx)
+                if start <= i <= end:
+                    arr_v = np.asarray(val, dtype=np.float32)
+                    if arr_v.shape != obj_arr.shape[1:]:
+                        arr_v = _resize_mask(arr_v, obj_arr.shape[1:])
+                    obj_arr[i] = np.clip(arr_v, 0.0, 1.0)
+            idx_0 = int(oid_val) - 1
+            if 0 <= idx_0 < len(seed.objects):
+                o_frame = int(seed.object_frames[idx_0]) if idx_0 < len(seed.object_frames) else int(seed.frame)
+                if start <= o_frame <= end:
+                    if overwrite_seed or o_frame not in frame_dict or (restore_seed_frames and o_frame in restore_seed_frames):
+                        obj_arr[o_frame] = np.asarray(seed.objects[idx_0][1], dtype=np.float32)
+            elif int(oid_val) == int(seed.object_id) and start <= int(seed.frame) <= end:
+                if overwrite_seed or int(seed.frame) not in frame_dict or (restore_seed_frames and int(seed.frame) in restore_seed_frames):
+                    obj_arr[int(seed.frame)] = np.asarray(seed.mask, dtype=np.float32)
+            for r_oid, r_frame, r_mask in getattr(seed, "refinement_masks", ()):
+                if int(r_oid) == int(oid_val) and start <= int(r_frame) <= end and int(r_frame) not in frame_dict:
+                    obj_arr[int(r_frame)] = np.maximum(obj_arr[int(r_frame)], np.asarray(r_mask, dtype=np.float32))
+            if restore_bases and len(prompts) <= 1:
+                for f_idx, base_val in restore_bases.items():
+                    if start <= int(f_idx) <= end:
+                        obj_arr[int(f_idx)] = np.asarray(base_val, dtype=np.float32)
+            return obj_arr
+
+        if not frame_overlays:
+            _store_object_track_mask(source_digest, 0, raw, prompt_key=combined_primary_key, is_clean=True)
+            if object_masks_out:
+                for oid, frame_dict in object_masks_out.items():
+                    obj_arr = _build_object_track_array(int(oid), frame_dict)
+                    _store_object_track_mask(source_digest, int(oid), obj_arr, prompt_key=_obj_cache_key(int(oid)), is_clean=True)
+            elif len(prompts) <= 1:
+                _store_object_track_mask(source_digest, 1, raw, prompt_key=_obj_cache_key(1), is_clean=True)
+        elif warmup_object_masks_out and not pre_overlay_seed_frames:
+            clean_union = np.zeros(images.shape[:3], dtype=np.float32)
+            for oid, frame_dict in warmup_object_masks_out.items():
+                obj_arr = _build_object_track_array(int(oid), frame_dict, overwrite_seed=True)
+                np.maximum(clean_union, obj_arr, out=clean_union)
+                _store_object_track_mask(source_digest, int(oid), obj_arr, prompt_key=_obj_cache_key(int(oid)), is_clean=True)
+            _store_object_track_mask(source_digest, 0, clean_union, prompt_key=combined_primary_key, is_clean=True)
+        else:
+            # No pre-existing clean track was available (e.g. first track already had
+            # overlays). Strip pre-overlay baselines on edited frames before caching
+            # with is_clean=False so a real clean entry is never overwritten.
+            fallback_union = raw.copy()
+            for f_idx, base_mask in pre_overlay_seed_frames.items():
+                if start <= int(f_idx) <= end:
+                    fallback_union[int(f_idx)] = np.asarray(base_mask, dtype=np.float32)
+            for f_idx, base_mask in pre_overlay_bases_out.items():
+                if start <= int(f_idx) <= end:
+                    fallback_union[int(f_idx)] = np.asarray(base_mask, dtype=np.float32)
+            _store_object_track_mask(source_digest, 0, fallback_union, prompt_key=combined_primary_key, is_clean=False)
+            if object_masks_out:
+                seed_restore_set = set(pre_overlay_seed_frames)
+                for oid, frame_dict in object_masks_out.items():
+                    obj_arr = _build_object_track_array(
+                        int(oid),
+                        frame_dict,
+                        restore_seed_frames=seed_restore_set,
+                        restore_bases=pre_overlay_bases_out,
+                    )
+                    _store_object_track_mask(source_digest, int(oid), obj_arr, prompt_key=_obj_cache_key(int(oid)), is_clean=False)
+            elif len(prompts) <= 1:
+                _store_object_track_mask(source_digest, 1, fallback_union, prompt_key=_obj_cache_key(1), is_clean=False)
         return SAM3VideoResult(raw, edit_bases, anchors, meta)
+
+
+def cached_frame_mask(
+    images: np.ndarray,
+    parsed: Mapping[str, Any],
+    *,
+    frame: int,
+) -> tuple[np.ndarray, dict[str, Any]] | None:
+    """Return a cached SAM3 frame mask for ``frame`` without invoking native inference."""
+
+    images = np.asarray(images)
+    if images.ndim != 4 or images.shape[0] < 1:
+        return None
+    frame = int(frame)
+    if not 0 <= frame < images.shape[0]:
+        return None
+    prompts = _prompt_events(parsed, frame)
+    if not prompts:
+        return None
+    sam3_cfg = parsed.get("sam3") if isinstance(parsed.get("sam3"), Mapping) else {}
+    selected_prompts = prompts if sam3_cfg.get("objects") else prompts[:1]
+    source_digest = _source_digest(images, normalize=False)
+    prompt_digest = _prompt_digest(prompts, frame)
+    seed_token = str(sam3_cfg.get("seed_token", "") or "")
+    seed: SAM3Seed | None = None
+    with _CACHE_LOCK:
+        if seed_token:
+            cand = _SEED_CACHE.get(seed_token)
+            if cand is not None and cand.source_digest == source_digest:
+                cand_prompts = _prompt_events(parsed, cand.frame)
+                if cand_prompts and cand.prompt_digest == _prompt_digest(cand_prompts, cand.frame):
+                    seed = cand
+        if seed is None:
+            for cand in reversed(list(_SEED_CACHE.values())):
+                if cand.source_digest == source_digest and cand.frame == frame and cand.prompt_digest == prompt_digest:
+                    seed = cand
+                    break
+        recent_masks: dict[tuple[int, str], np.ndarray] = {}
+        if seed is None:
+            for cand in _SEED_CACHE.values():
+                if cand.source_digest != source_digest:
+                    continue
+                for idx, (key, object_mask) in enumerate(cand.objects):
+                    c_frame = cand.object_frames[idx] if idx < len(cand.object_frames) else cand.frame
+                    if int(c_frame) == frame:
+                        recent_masks[(int(c_frame), key)] = object_mask
+    expected = tuple(int(v) for v in images[frame].shape[:2])
+    mask = np.zeros(expected, dtype=bool)
+    matched = False
+    computed_frames: set[int] = set()
+    if seed is not None:
+        if int(seed.frame) == frame:
+            mask = np.asarray(seed.mask, dtype=bool).copy()
+        else:
+            for idx, (_, obj_mask) in enumerate(seed.objects):
+                obj_f = int(seed.object_frames[idx]) if idx < len(seed.object_frames) else int(seed.frame)
+                if obj_f == frame:
+                    np.logical_or(mask, np.asarray(obj_mask, dtype=bool), out=mask)
+            for _r_oid, r_frame, r_mask in getattr(seed, "refinement_masks", ()):
+                if int(r_frame) == frame:
+                    np.logical_or(mask, np.asarray(r_mask, dtype=bool), out=mask)
+        computed_frames = {int(seed.frame), *(int(f) for f in seed.object_frames)}
+        return mask, {
+            "frame_ready": True,
+            "track_ready": False,
+            "frame": int(seed.frame),
+            "seed_token": seed.token,
+            "computed_frames": sorted(computed_frames),
+        }
+    for item in selected_prompts:
+        obj_frame = int(item.get("frame", frame))
+        if obj_frame != frame:
+            continue
+        obj_key = _object_primary_key(item, frame)
+        cached_obj = recent_masks.get((obj_frame, obj_key))
+        if cached_obj is not None and cached_obj.shape == expected:
+            np.logical_or(mask, cached_obj, out=mask)
+            matched = True
+            computed_frames.add(obj_frame)
+    if not matched:
+        return None
+    return mask, {
+        "frame_ready": True,
+        "track_ready": False,
+        "frame": frame,
+        "seed_token": seed_token,
+        "computed_frames": sorted(computed_frames),
+    }
 
 
 def frame_result(images: np.ndarray, parsed: Mapping[str, Any], *, frame: int) -> SAM3VideoResult:
@@ -1683,6 +1929,7 @@ __all__ = [
     "SAM3VideoError",
     "SAM3Seed",
     "SAM3VideoResult",
+    "cached_frame_mask",
     "calculate_frame",
     "frame_result",
     "track_video",

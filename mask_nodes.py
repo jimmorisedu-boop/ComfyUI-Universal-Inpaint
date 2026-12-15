@@ -25,6 +25,8 @@ from .mask_core import (
     _data_url,
     _json_value,
     _mask_png_payload,
+    _raw_tracking_cache_get,
+    _raw_tracking_cache_key,
     build_mask_sequence,
     cache_preview_assets,
     canonical_mask_data,
@@ -40,7 +42,7 @@ from .mask_core import (
     raw_tracking_cache_info,
     restore_crop_window,
 )
-from .mask_sam3_video import SAM3VideoError, _overlay_events, _prompt_events, calculate_frame
+from .mask_sam3_video import SAM3VideoError, _overlay_events, _prompt_events, cached_frame_mask, calculate_frame
 from .inpaint_padding import (
     THSFrameExactTrim,
     THSFramePadToMultiple,
@@ -313,6 +315,8 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
     layers_preview_meta: list[dict[str, Any]] = []
     emit_layer_masks = isinstance(parsed.get("layers"), list) and len(parsed["layers"]) > 1
     layer_raw_frames: dict[str, np.ndarray] = {}
+    layer_eb_frames: dict[str, np.ndarray] = {}
+    preserved_layers: list[str] = []
     if isinstance(parsed.get("layers"), list):
         drawn = np.zeros((height, width), dtype=np.float32)
         composite_base = np.zeros((height, width), dtype=np.float32)
@@ -350,15 +354,74 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
                     o_doc["anchors"] = layer["anchors"]
                 if layer["type"] == "sam3" and isinstance(layer.get("sam3"), dict):
                     o_doc["sam3"] = layer["sam3"]
+                if not (o_start <= frame <= o_end):
+                    l_raw_frame = np.zeros((height, width), dtype=np.float32)
+                    l_sam3 = {}
+                    l_anchors = []
                 # Skip untracked companion SAM3 layers so frame preview never triggers an extra native track.
-                if layer["type"] == "sam3" and not (
+                elif layer["type"] == "sam3" and not (
                     isinstance(o_doc.get("sam3"), dict)
                     and o_doc["sam3"].get("action") == "track"
                     and o_doc["sam3"].get("seed_token")
                 ):
-                    l_raw_frame = np.zeros((height, width), dtype=np.float32)
-                    l_sam3 = {}
-                    l_anchors = []
+                    cached_hit = cached_frame_mask(norm_source, o_doc, frame=int(frame))
+                    o_events = _overlay_events(o_doc, frame)
+                    if cached_hit is not None:
+                        base_f, l_sam3 = cached_hit
+                        base_arr = np.asarray(base_f, dtype=np.float32)
+                        l_raw_frame = rasterize_events(o_events, height, width, norm_source[frame], base_arr) if o_events else base_arr
+                        l_anchors = sorted(int(f) for f in l_sam3.get("computed_frames", [int(frame)]))
+                    else:
+                        l_raw_frame = rasterize_events(o_events, height, width, norm_source[frame]) if o_events else np.zeros((height, width), dtype=np.float32)
+                        l_sam3 = {}
+                        l_anchors = [int(frame)] if o_events else []
+                        if _prompt_events(o_doc, int(frame)) or (isinstance(o_doc.get("frames"), dict) and o_doc["frames"]):
+                            preserved_layers.append(str(layer["id"]))
+                elif layer["type"] == "optical_flow":
+                    # Avoid running slow full-video Optical Flow on a single-frame SAM3 click:
+                    # reuse cached sequence if available, otherwise fall back to instant frame/nearest-anchor preview.
+                    o_key = _raw_tracking_cache_key(norm_source, o_doc, "optical_flow", o_start, o_end)
+                    o_cached = _raw_tracking_cache_get(o_key)
+                    if o_cached is not None:
+                        l_seq, _o_eb, l_anchors_set = o_cached
+                        l_raw_frame = l_seq[frame]
+                        l_anchors = sorted(int(f) for f in l_anchors_set)
+                        l_sam3 = {}
+                    else:
+                        if isinstance(o_doc.get("frames"), dict) and o_doc["frames"]:
+                            preserved_layers.append(str(layer["id"]))
+                        o_buckets = o_doc.get("frames", {}) if isinstance(o_doc.get("frames"), dict) else {}
+                        indep_frames = sorted(
+                            int(ok)
+                            for ok, ob in o_buckets.items()
+                            if o_start <= int(ok) <= o_end and not bool(ob.get("inherit", False))
+                        )
+                        if frame in indep_frames:
+                            l_raw_frame = rasterize_events(
+                                list(o_buckets[str(frame)].get("events", [])), height, width, norm_source[frame]
+                            )
+                            l_anchors = indep_frames
+                        elif str(frame) in o_buckets:
+                            ob = o_buckets[str(frame)]
+                            if indep_frames:
+                                nearest_f = min(indep_frames, key=lambda item: (abs(item - frame), item))
+                                base_f = rasterize_events(
+                                    list(o_buckets[str(nearest_f)].get("events", [])), height, width, norm_source[nearest_f]
+                                )
+                            else:
+                                base_f = np.zeros((height, width), dtype=np.float32)
+                            l_raw_frame = rasterize_events(list(ob.get("events", [])), height, width, norm_source[frame], base_f)
+                            l_anchors = sorted({*indep_frames, int(frame)})
+                        elif indep_frames:
+                            nearest_f = min(indep_frames, key=lambda item: (abs(item - frame), item))
+                            l_raw_frame = rasterize_events(
+                                list(o_buckets[str(nearest_f)].get("events", [])), height, width, norm_source[nearest_f]
+                            )
+                            l_anchors = indep_frames
+                        else:
+                            l_raw_frame = np.zeros((height, width), dtype=np.float32)
+                            l_anchors = []
+                        l_sam3 = {}
                 else:
                     try:
                         l_seq, _, l_anchors_set, l_sam3 = _compute_layer_raw(
@@ -372,10 +435,16 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
                         l_anchors = []
                 l_base_frame = l_raw_frame
                 l_has = bool(np.any(l_raw_frame > 1e-5))
+            if not (o_start <= frame <= o_end if str(layer["id"]) != active_id else start <= frame <= end):
+                l_raw_frame = np.zeros((height, width), dtype=np.float32)
+                l_base_frame = l_raw_frame
+                l_has = False
             _apply_layer_blend(drawn, l_raw_frame, layer["blend"])
             _apply_layer_blend(composite_base, l_base_frame, layer["blend"])
             if emit_layer_masks and l_has:
                 layer_raw_frames[str(layer["id"])] = l_raw_frame
+            if emit_layer_masks and str(layer["id"]) == active_id and not np.array_equal(l_base_frame, l_raw_frame):
+                layer_eb_frames[str(layer["id"])] = l_base_frame
             layers_preview_meta.append({
                 "id": layer["id"],
                 "name": layer["name"],
@@ -408,6 +477,13 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
             layer_id: _data_url(_mask_png_payload(layer_arr, size), "image/png")
             for layer_id, layer_arr in layer_raw_frames.items()
         }
+        if layer_eb_frames:
+            patch["layer_edit_bases"] = {
+                layer_id: (_data_url(_mask_png_payload(eb_arr, size), "image/png") if np.any(eb_arr > 1e-5) else "zero")
+                for layer_id, eb_arr in layer_eb_frames.items()
+            }
+        if preserved_layers:
+            patch["preserved_layers"] = preserved_layers
     if seed is not None and (seed.objects or getattr(seed, "refinement_masks", ())):
         from PIL import Image
 
@@ -576,7 +652,7 @@ class THSUniversalMaskEditor:
                     if response is not None:
                         return response
             source = _normalize_images(source)
-            mask, parsed, anchors, edit_bases, sam3_meta, raw_mask, layers_meta, layer_masks = build_mask_sequence(
+            mask, parsed, anchors, edit_bases, sam3_meta, raw_mask, layers_meta, layer_masks, layer_edit_bases = build_mask_sequence(
                 source,
                 mask_data,
                 tracking_mode=tracking_mode,
@@ -590,6 +666,7 @@ class THSUniversalMaskEditor:
                 return_raw_mask=True,
                 return_layers_meta=True,
                 return_layer_masks=True,
+                return_layer_edit_bases=True,
             )
         except (MaskSourceMismatch, MaskRefinementError, SAM3VideoError) as exc:
             if editor_frame_preview and not isinstance(exc, MaskSourceMismatch):
@@ -631,6 +708,7 @@ class THSUniversalMaskEditor:
             edit_bases=edit_bases,
             raw_masks=raw_mask,
             layer_masks=layer_masks or None,
+            layer_edit_bases=layer_edit_bases or None,
             source_session=session,
         )
         preview_kwargs: dict[str, Any] = {}
@@ -638,6 +716,8 @@ class THSUniversalMaskEditor:
             preview_kwargs = {"edit_bases": edit_bases, "raw_masks": raw_mask}
             if layer_masks:
                 preview_kwargs["layer_masks"] = layer_masks
+            if layer_edit_bases:
+                preview_kwargs["layer_edit_bases"] = layer_edit_bases
         previews = encode_preview_assets(source, mask, **preview_kwargs)
         raw_cache_info = raw_tracking_cache_info()
         preview = _preview_tensor(source, mask) if preview_output else _execution_blocker(None)

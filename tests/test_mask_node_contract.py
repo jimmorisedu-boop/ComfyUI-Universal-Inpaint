@@ -750,6 +750,87 @@ def test_node_multilayer_meta_frame_preview_and_smart_blocker(monkeypatch):
     assert disabled_patch_obj["has_layer_masks"] is True
     assert set(disabled_patch_obj["layer_masks"].keys()) == {"l-static"}
 
+    # 5) Companion cached SAM3 layer is preserved in zero extra GPU calls and out-of-range companion is skipped.
+    sam3_video.clear_sam3_video_cache()
+    comp_calls = []
+
+    def fake_predict_by_pos(image, event, **_kwargs):
+        comp_calls.append(event)
+        m = np.zeros((32, 40), dtype=bool)
+        pts = list(event.get("points") or [])
+        if pts and float(pts[0][0]) > 0.5:
+            m[16:28, 24:36] = True
+        else:
+            m[4:12, 4:14] = True
+        return m
+
+    monkeypatch.setattr(sam3_video, "_predict_native", fake_predict_by_pos)
+    comp_init_doc = json.dumps(
+        {
+            "editor_request": "sam3_frame_v1",
+            "layers": [
+                {
+                    "id": "l-comp-sam3",
+                    "type": "sam3",
+                    "blend": "add",
+                    "enabled": True,
+                    "sam3": {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.2, 0.2]], "labels": [1]}},
+                    "frames": {},
+                },
+            ],
+            "active_layer_id": "l-comp-sam3",
+        }
+    )
+    comp_init_res = THSUniversalMaskEditor().run(source, comp_init_doc, tracking_mode="sam3", grow=0, feather=0)
+    comp_token = comp_init_res["ui"]["universal_mask_meta"][0]["sam3"]["seed_token"]
+    assert len(comp_calls) == 1
+
+    # Now active layer 2 runs sam3_frame_v1 on frame 0: companion SAM3 must reuse cache (only 1 predict for active!),
+    # while out-of-range static layer (start_frame=2, end_frame=2) is skipped cleanly.
+    comp_calls.clear()
+    two_sam3_doc = json.dumps(
+        {
+            "editor_request": "sam3_frame_v1",
+            "layers": [
+                {
+                    "id": "l-comp-sam3",
+                    "type": "sam3",
+                    "blend": "add",
+                    "enabled": True,
+                    "sam3": {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.2, 0.2]], "labels": [1]}},
+                    "frames": {},
+                },
+                {
+                    "id": "l-active-sam3",
+                    "type": "sam3",
+                    "blend": "add",
+                    "enabled": True,
+                    "sam3": {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.75, 0.75]], "labels": [1]}},
+                    "frames": {},
+                },
+                {
+                    "id": "l-oob",
+                    "type": "static",
+                    "blend": "add",
+                    "enabled": True,
+                    "start_frame": 2,
+                    "end_frame": 2,
+                    "frames": {"2": {"events": [{"type": "rect", "mode": "add", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}]}},
+                },
+            ],
+            "active_layer_id": "l-active-sam3",
+        }
+    )
+    two_res = THSUniversalMaskEditor().run(source, two_sam3_doc, tracking_mode="sam3", grow=0, feather=0)
+    assert len(comp_calls) == 1, "only active SAM3 layer should invoke native prediction during frame preview"
+    two_patch = two_res["ui"]["universal_mask_frame_patch"][0]
+    assert set(two_patch["layer_masks"].keys()) == {"l-comp-sam3", "l-active-sam3"}
+    assert "l-oob" not in two_patch["layer_masks"]
+    comp_meta_entry = next(entry for entry in two_res["ui"]["universal_mask_meta"][0]["layers"] if entry["id"] == "l-comp-sam3")
+    assert comp_meta_entry["has_mask"] is True
+    assert comp_meta_entry["sam3"]["seed_token"] == comp_token
+
+
 
 def test_anchor_align_composite_node_contract(monkeypatch):
     monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))

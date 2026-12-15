@@ -1158,3 +1158,161 @@ def test_postprocess_mask_contour_modes_edge_protection_and_pipeline():
     assert float(border_in[0, 20, 14]) == pytest.approx(1.0)
 
 
+def test_sequential_inherited_corrections_accumulate_chronologically():
+    images = _clip(frames=5, height=40, width=50)
+    doc = {
+        "frames": {
+            "0": {"events": [{"type": "rect", "mode": "add", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3}]},
+            "1": {"inherit": True, "events": [{"type": "rect", "mode": "add", "x": 0.6, "y": 0.1, "w": 0.2, "h": 0.2}]},
+            "3": {"inherit": True, "events": [{"type": "rect", "mode": "erase", "x": 0.1, "y": 0.1, "w": 0.1, "h": 0.1}]},
+        }
+    }
+    mask, _parsed, anchors, edit_bases = build_mask_sequence(
+        images, doc, tracking_mode="keyframes", grow=0, feather=0, return_edit_bases=True
+    )
+    assert anchors == {0, 1, 3}
+    # Frame 3 inherits frame 1's added rectangle AND keeps frame 0's untouched region while erasing its corner.
+    assert float(mask[3, 6, 35]) == 1.0
+    assert float(mask[3, 5, 6]) == 0.0
+    assert float(mask[3, 13, 16]) == 1.0
+    assert float(edit_bases[3, 6, 35]) == 1.0
+
+    # Optical flow shares the same chronological accumulation without dropping frame 1's correction on frame 3.
+    flow_mask, _p2, _a2, flow_bases = build_mask_sequence(
+        images, doc, tracking_mode="optical_flow", grow=0, feather=0, return_edit_bases=True
+    )
+    assert float(flow_mask[3, 6, 35]) > 0.5
+    assert float(flow_mask[3, 5, 6]) == 0.0
+    assert float(flow_bases[3, 6, 35]) > 0.5
+
+
+def test_static_mode_refines_rectangle_against_its_own_frame_image():
+    pytest.importorskip("cv2")
+    import cv2
+
+    images = _clip(frames=3, height=80, width=100)
+    # Frame 2 has a bright ellipse inside the refine box; frame 0 is pure black.
+    cv2.ellipse(images[2], (50, 40), (16, 20), 0, 0, 360, (0.9, 0.4, 0.2), -1)
+    doc = {
+        "frames": {
+            "2": {
+                "events": [
+                    {"type": "rect", "mode": "add", "refine": True, "refine_method": "grabcut", "x": 0.2, "y": 0.1, "w": 0.6, "h": 0.8}
+                ]
+            }
+        }
+    }
+    mask, _parsed, _anchors = build_mask_sequence(images, doc, tracking_mode="static", grow=0, feather=0)
+    assert float(mask[2, 40, 50]) == 1.0
+    assert float(mask[2, 10, 22]) == 0.0
+    assert np.array_equal(mask[0], mask[2])
+
+
+def test_multilayer_emits_layer_edit_bases_only_on_edited_frames(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    images = _clip(frames=3, height=32, width=40)
+    doc = {
+        "layers": [
+            {
+                "id": "l-1",
+                "type": "keyframes",
+                "blend": "add",
+                "enabled": True,
+                "frames": {
+                    "0": {"events": [{"type": "rect", "mode": "add", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3}]},
+                    "2": {"inherit": True, "events": [{"type": "rect", "mode": "add", "x": 0.6, "y": 0.6, "w": 0.2, "h": 0.2}]},
+                },
+            },
+            {
+                "id": "l-2",
+                "type": "static",
+                "blend": "add",
+                "enabled": True,
+                "frames": {"0": {"events": [{"type": "rect", "mode": "add", "x": 0.4, "y": 0.1, "w": 0.1, "h": 0.1}]}},
+            },
+        ],
+        "active_layer_id": "l-1",
+    }
+    mask, _parsed, _a, _eb, _sm, _raw, _lmeta, layer_masks, layer_edit_bases = build_mask_sequence(
+        images,
+        doc,
+        tracking_mode="keyframes",
+        grow=0,
+        feather=0,
+        return_edit_bases=True,
+        return_sam3_meta=True,
+        return_raw_mask=True,
+        return_layers_meta=True,
+        return_layer_masks=True,
+        return_layer_edit_bases=True,
+    )
+    assert "l-1" in layer_edit_bases
+    # Frame 0 is an independent anchor -> pre-overlay edit_base is zero.
+    assert float(layer_edit_bases["l-1"][0].max()) == 0.0
+    # Frame 2 is an inherited edit -> pre-overlay edit_base holds frame 0's rect without frame 2's added rect.
+    assert float(layer_edit_bases["l-1"][2, 5, 6]) == 1.0
+    assert float(layer_edit_bases["l-1"][2, 22, 26]) == 0.0
+
+    monkeypatch.setitem(sys.modules, "folder_paths", types.SimpleNamespace(get_temp_directory=lambda: str(tmp_path)))
+    descriptors, info = cache_preview_assets(
+        images, mask, layer_masks=layer_masks, layer_edit_bases=layer_edit_bases
+    )
+    assert info["available"] is True
+    assert descriptors[0]["layer_edit_bases"]["l-1"] == "zero"
+    assert "l-1" not in descriptors[1].get("layer_edit_bases", {})
+    assert isinstance(descriptors[2]["layer_edit_bases"]["l-1"], dict)
+
+
+def test_sam3_box_object_allows_negative_only_same_frame_refinement():
+    images = _clip(frames=2)
+    doc = {
+        "tracking_mode": "sam3",
+        "sam3": {
+            "action": "frame",
+            "frame": 0,
+            "direction": "both",
+            "objects": [
+                {
+                    "object_id": 1,
+                    "frame": 0,
+                    "x": 0.1,
+                    "y": 0.1,
+                    "w": 0.5,
+                    "h": 0.5,
+                    "points": [[0.3, 0.3]],
+                    "labels": [0],
+                }
+            ],
+        },
+        "frames": {},
+    }
+    parsed = parse_mask_data(doc, images.shape[0], width=images.shape[2], height=images.shape[1])
+    obj = parsed["sam3"]["objects"][0]
+    assert obj["x"] == pytest.approx(0.1)
+    assert obj["points"] == [[0.3, 0.3]]
+    assert obj["labels"] == [0]
+
+    bad_doc = {
+        "tracking_mode": "sam3",
+        "sam3": {
+            "action": "frame",
+            "frame": 0,
+            "direction": "both",
+            "objects": [
+                {
+                    "object_id": 1,
+                    "frame": 0,
+                    "points": [[0.3, 0.3]],
+                    "labels": [0],
+                }
+            ],
+        },
+        "frames": {},
+    }
+    with pytest.raises(MaskDataError, match="positive"):
+        parse_mask_data(bad_doc, images.shape[0], width=images.shape[2], height=images.shape[1])
+
+
+

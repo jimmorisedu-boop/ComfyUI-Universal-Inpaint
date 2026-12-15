@@ -476,14 +476,22 @@ def _predict_native(
     if array.ndim != 3 or array.shape[-1] < 3:
         raise SAM3UnavailableError("SAM3 rectangle refinement requires an HxWx3 source frame")
     height, width = map(int, array.shape[:2])
-    point_mode = isinstance(event.get("points"), (list, tuple))
-    if point_mode:
+    has_box = all(name in event for name in ("x", "y", "w", "h"))
+    has_points = isinstance(event.get("points"), (list, tuple)) and len(event.get("points")) > 0
+    if not has_box and not has_points:
+        raise SAM3UnavailableError("SAM3 prompt requires a rectangle or point coordinates")
+    if has_box:
+        x0, y0, x1, y1 = _rectangle_bounds(event, height, width)
+    else:
         x0 = y0 = 0
         x1, y1 = width - 1, height - 1
-    else:
-        x0, y0, x1, y1 = _rectangle_bounds(event, height, width)
     selection = np.zeros((height, width), dtype=bool)
-    selection[y0:y1 + 1, x0:x1 + 1] = True
+    if has_points:
+        # When refinement points accompany a box (or points-only mode), allow
+        # positive additions anywhere inside the frame.
+        selection[:, :] = True
+    else:
+        selection[y0:y1 + 1, x0:x1 + 1] = True
     selected_pixels = int(selection.sum())
     if selected_pixels < 1:
         raise SAM3UnavailableError("SAM3 prompt received an empty selection")
@@ -514,10 +522,10 @@ def _predict_native(
                 "enable_inst_interactivity=True"
             )
         state = processor.set_image(pil_image)
-        raw_box = None
+        raw_box = np.asarray([x0, y0, x1, y1], dtype=np.float32) if has_box else None
         point_coords = None
         point_labels = None
-        if point_mode:
+        if has_points:
             raw_points = event.get("points", [])
             point_coords = np.asarray(
                 [[float(point[0]) * max(1, width - 1), float(point[1]) * max(1, height - 1)] for point in raw_points],
@@ -526,8 +534,6 @@ def _predict_native(
             point_labels = np.asarray(event.get("labels", [1] * len(point_coords)), dtype=np.int32)
             if point_coords.ndim != 2 or point_coords.shape[1] != 2 or len(point_coords) != len(point_labels):
                 raise SAM3UnavailableError("SAM3 point prompt must contain matching points and labels")
-        else:
-            raw_box = np.asarray([x0, y0, x1, y1], dtype=np.float32)
         mask_tensor = None
         if mask_input is not None:
             mh, mw = 256, 256
@@ -569,7 +575,7 @@ def _predict_native(
             raise SAM3UnavailableError("SAM3 returned no mask candidates for the prompt")
         pos_pixels: list[tuple[int, int]] = []
         neg_pixels: list[tuple[int, int]] = []
-        if point_mode and point_coords is not None and point_labels is not None:
+        if has_points and point_coords is not None and point_labels is not None:
             for (px, py), lbl in zip(point_coords, point_labels):
                 cx = min(max(0, int(round(float(px)))), width - 1)
                 cy = min(max(0, int(round(float(py)))), height - 1)

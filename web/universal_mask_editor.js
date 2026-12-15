@@ -812,6 +812,10 @@ function addStyles(root, instanceKey = "editor") {
       .ths-mask-editor .ths-layer-blend[data-blend="intersect"] { color: ${COLORS.warning}; border-color: color-mix(in oklab, ${COLORS.warning} 55%, transparent); }
       .ths-mask-editor .ths-layers-add { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
       .ths-mask-editor .ths-layers-add .ths-layer-add-btn { min-height: 26px; min-block-size: 26px; padding: 3px 4px; font-size: 11px; font-weight: 500; line-height: 1.2; border-radius: 5px; white-space: nowrap; }
+      .ths-mask-editor .ths-layers-add .ths-layer-add-subtract { grid-column: 1 / -1; color: ${COLORS.danger}; border-color: color-mix(in oklab, ${COLORS.danger} 42%, transparent); background: color-mix(in oklab, ${COLORS.danger} 7%, ${COLORS.panel2}); }
+      @media (hover: hover) {
+        .ths-mask-editor .ths-layers-add .ths-layer-add-subtract:hover:not(:disabled) { background: color-mix(in oklab, ${COLORS.danger} 15%, ${COLORS.panel2}); border-color: color-mix(in oklab, ${COLORS.danger} 62%, transparent); }
+      }
       .ths-mask-editor .ths-mask-alert-overlay { position: absolute; z-index: 4; inset-block-start: 8px; inset-inline: 8px; display: none; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; background: color-mix(in oklab, ${COLORS.panel} 94%, black); border: 1px solid ${COLORS.border}; box-shadow: 0 6px 20px rgb(0 0 0 / 0.45); color: ${COLORS.text}; font-size: 12px; line-height: 1.4; pointer-events: auto; }
       .ths-mask-editor .ths-mask-alert-overlay[data-state="warn"] { border-color: color-mix(in oklab, ${COLORS.warning} 58%, transparent); }
       .ths-mask-editor .ths-mask-alert-overlay[data-state="error"] { border-color: color-mix(in oklab, ${COLORS.danger} 60%, transparent); color: ${COLORS.danger}; }
@@ -1311,6 +1315,12 @@ export function createUniversalMaskEditor(node, options = {}) {
     }
     const refineMethodLabel = labelControl("Метод", refineMethod);
     settingsRow.append(refineMethodLabel);
+    const penEraseToggle = button("Перо: вырезать");
+    penEraseToggle.setAttribute("aria-label", "Вырезать пером");
+    penEraseToggle.setAttribute("aria-pressed", "false");
+    penEraseToggle.style.display = "none";
+    assignTooltipMetadata(penEraseToggle, "Когда включено — замкнутый контур Пера вырезает (стирает) область из маски активного слоя.");
+    settingsRow.append(penEraseToggle);
     root.append(settingsRow);
 
     const timeline = createElement("div", { display: "flex", flexDirection: "column", gap: "6px", paddingTop: "4px", borderTop: `1px solid ${COLORS.borderSoft}` }, "ths-mask-timeline");
@@ -1444,9 +1454,10 @@ export function createUniversalMaskEditor(node, options = {}) {
         ["optical_flow", "+ Flow", "Добавить слой Optical Flow (трекинг области по движению)"],
         ["keyframes", "+ Ключи", "Добавить слой ручных ключей"],
         ["static", "+ Статика", "Добавить неподвижный слой маски"],
+        ["subtract_flow", "− Вырез", "Добавить вычитающий (−) слой Optical Flow — стирает из всех слоёв выше"],
     ]) {
         const addBtn = button(shortLabel);
-        addBtn.className = `${addBtn.className || ""} ths-layer-add-btn`.trim();
+        addBtn.className = `${addBtn.className || ""} ths-layer-add-btn${layerType === "subtract_flow" ? " ths-layer-add-subtract" : ""}`.trim();
         addBtn.setAttribute("data-layer-type", layerType);
         assignTooltipMetadata(addBtn, tip);
         addLayerButtons[layerType] = addBtn;
@@ -1461,7 +1472,7 @@ export function createUniversalMaskEditor(node, options = {}) {
     objectControls.append(objectLabel);
     selectionPanel.append(layersContainer, layersAddRow, modeLabel, modeHint, objectControls);
     const edgesPanel = section("2. Настройки маски");
-    edgesPanel.append(maskSettingsGroup, brushLabel, refine, refineMethodLabel);
+    edgesPanel.append(maskSettingsGroup, brushLabel, refine, refineMethodLabel, penEraseToggle);
     const trackingPanel = section("3. Диапазон трекинга");
     trackingPanel.append(directionLabel, rangeRow);
     timelineLine.append(fpsReadout);
@@ -1806,7 +1817,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         metadata: {}, metadataAnchors: [], frameItems: new Map(), previews: new Map(), imageCache: new Map(), imagePending: new Map(),
         loadGeneration: 0, sourceGeneration: 0, missingFrame: false,
         anchors: explicitAnchors(documentState), localEdits: false, dirty: false, previewStale: false, resetBlank: false, previewSignature: "", editRevision: 0, pendingPreview: null, widgetSnapshot: widgetSnapshot(node), modeSnapshot: String(widgetValue(node, "tracking_mode", "")), serverMaskSettings: null,
-        active: null, penPath: [], penHover: null, penSnapClose: false, ghost: null, grabcut: false, refineMethod: node.properties?.__thsRefineMethod === "sam3" ? "sam3" : "grabcut", dpr: 1, zoom: 1, panX: 0, panY: 0, panning: null,
+        active: null, penPath: [], penHover: null, penSnapClose: false, penErase: false, lastEditWarned: false, ghost: null, grabcut: false, refineMethod: node.properties?.__thsRefineMethod === "sam3" ? "sam3" : "grabcut", dpr: 1, zoom: 1, panX: 0, panY: 0, panning: null,
         playbackSpeed: 1, playing: false, timer: null, history: [], historyIndex: -1, dialogOpen: false, dialogReturnFocus: null,
         markerKey: "", previewUse: 0, lastPointer: null, destroyed: false, pendingSource: null,
         sourceMismatch: null, lastMismatch: null, mismatchBlocked: false, previousMaskBackup: null, previousMaskDismissed: false, dismissedAlertKey: "",
@@ -2219,6 +2230,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             };
         }
         directionSelect.value = state.sam3.direction;
+        state.penErase = false;
         syncConfiguredToolState({ resetLegacy: true });
         state.anchors = explicitAnchors(documentState);
         state.widgetSnapshot = widgetSnapshot(node);
@@ -2242,7 +2254,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         draw();
         return true;
     }
-    function addLayer(type) {
+    function addLayer(type, { blend = "add", name = "" } = {}) {
         if (state.mismatchBlocked || state.pendingPreview || state.pendingQueue) return false;
         if (currentLayers().length >= MAX_MASK_LAYERS) {
             setStatus(`Достигнут лимит слоёв (${MAX_MASK_LAYERS}).`, "warn");
@@ -2250,12 +2262,23 @@ export function createUniversalMaskEditor(node, options = {}) {
         }
         saveCurrentLayerState();
         const layers = currentLayers();
-        const cleanType = ["sam3", "optical_flow", "keyframes", "static"].includes(type) ? type : "optical_flow";
+        const resolvedType = type === "subtract_flow" ? "optical_flow" : type;
+        const resolvedBlend = type === "subtract_flow" ? "subtract" : (["add", "subtract", "intersect"].includes(blend) ? blend : "add");
+        const cleanType = ["sam3", "optical_flow", "keyframes", "static"].includes(resolvedType) ? resolvedType : "optical_flow";
+        const resolvedName = name || (type === "subtract_flow"
+            ? (() => {
+                const used = new Set(layers.map((l) => String(l.name || "").trim()).filter(Boolean));
+                if (!used.has("Вырез")) return "Вырез";
+                let suffix = 2;
+                while (used.has(`Вырез #${suffix}`)) suffix += 1;
+                return `Вырез #${suffix}`;
+            })()
+            : nextLayerName(layers, cleanType));
         const created = {
             id: nextLayerId(layers),
-            name: nextLayerName(layers, cleanType),
+            name: resolvedName,
             type: cleanType,
-            blend: "add",
+            blend: resolvedBlend,
             enabled: true,
             start_frame: 0,
             end_frame: -1,
@@ -2519,7 +2542,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         setActionVisible(calculateFrame, modeIsSam3, calculateFrameWrap);
         setActionVisible(trackVideo, modeIsSam3, trackVideoWrap);
         directionLabel.style.display = modeIsSam3 ? "inline-flex" : "none";
-        refine.style.display = modeIsSam3 ? "none" : "inline-flex";
+        refine.style.display = "inline-flex";
         refineMethodLabel.style.display = modeIsSam3 ? "none" : "inline-flex";
         setActionVisible(prepare, !modeIsSam3, prepareWrap);
         setActionVisible(cancelRequest, Boolean(state.pendingPreview || state.pendingQueue), cancelRequestWrap);
@@ -2622,9 +2645,8 @@ export function createUniversalMaskEditor(node, options = {}) {
 
     function shouldInherit(frame, event = null) {
         // A correction can inherit only after an independently painted anchor
-        // exists and the backend supplied its raw edit baseline.  Source
-        // metadata alone is not a mask and must never turn the first stroke
-        // into an inherited correction.
+        // exists and either the backend supplied a mask baseline or the user
+        // initiates an erase correction on another frame before the first run.
         if (safeMode(node, documentState) === "static" || !hasIndependentAnchor()) return false;
         if (hasReliableEditBase(frame)) return true;
         const item = state.previews.get(frame) || state.frameItems.get(frame);
@@ -2637,14 +2659,10 @@ export function createUniversalMaskEditor(node, options = {}) {
             || item?.mask_url
         );
         if (sam3Mode() && (sam3FrameReady() || sam3TrackReady())) return hasFrameMask;
-        if (event?.mode === "erase" || state.mode === "erase") {
-            return Boolean(
-                item?.rawMaskImage?.naturalWidth
-                || item?.maskImage?.naturalWidth
-                || item?.raw_mask
-                || item?.mask
-                || item?.mask_url
-            );
+        if (event?.mode === "erase" || state.mode === "erase" || (event?.type === "polygon" && event?.mode === "erase")) {
+            const existingBucket = frameBucket(frame);
+            if (!existingBucket) return true;
+            return hasFrameMask;
         }
         return false;
     }
@@ -2971,6 +2989,14 @@ export function createUniversalMaskEditor(node, options = {}) {
 
     function frameNeedsDraft(frame) {
         if (state.resetBlank) return true;
+        const bucket = documentState.frames?.[String(Math.max(0, Math.round(frame)))];
+        if (sam3Mode() && !sam3TrackReady() && parseEvents(bucket).length > 0) {
+            const computed = state.sam3.computedFrames;
+            const inComputed = Array.isArray(computed) && computed.length
+                ? computed.includes(frame)
+                : Number(state.sam3.frame) === Number(frame) && sam3FrameReady();
+            if (!inComputed) return true;
+        }
         if (!frameHasDraft(frame)) return Boolean(state.active || state.ghost || state.penPath.length) && frame === state.frame;
         return state.previewStale || state.previewSignature !== documentSignature() || (frame === state.frame && Boolean(state.active || state.ghost || state.penPath.length));
     }
@@ -3120,7 +3146,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             for (let index = 0; index < state.penPath.length - 1; index += 1) traceSegment(state.penPath[index], state.penPath[index + 1]);
             ctx.lineCap = "round"; ctx.lineJoin = "round";
             ctx.strokeStyle = "rgba(15, 23, 42, 0.72)"; ctx.lineWidth = 3; ctx.stroke();
-            ctx.strokeStyle = COLORS.mask; ctx.lineWidth = 1.6; ctx.stroke();
+            ctx.strokeStyle = state.penErase ? COLORS.danger : COLORS.mask; ctx.lineWidth = 1.6; ctx.stroke();
         }
         if (state.penHover && !state.active) {
             const prev = state.penPath.at(-1);
@@ -3252,7 +3278,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             const hasPerLayerSources = layers.every((layer) => {
                 if (layer.enabled === false) return true;
                 if (layer.id === currentLayer?.id) return true;
-                if (preview.has_layer_masks || preview.layerMaskImages?.has(layer.id)) return true;
+                if (preview.has_layer_masks || preview.layerMaskImages?.has(layer.id) || preview.layer_masks?.[layer.id]) return true;
                 if (state.serverSingleLayerId === layer.id && (preview.rawMaskImage?.naturalWidth || preview.maskImage?.naturalWidth)) return true;
                 if (layer.type !== "sam3") return true;
                 const saved = state.layerSam3.get(layer.id);
@@ -3324,17 +3350,42 @@ export function createUniversalMaskEditor(node, options = {}) {
                     const clean = Boolean(serverSig && serverSig === layerContentSignature(effectiveLayer));
                     const serverImg = preview.layerMaskImages?.get(layer.id)
                         || (state.serverSingleLayerId === layer.id ? (preview.rawMaskImage || preview.maskImage) : null);
+                    const layerSam3State = layer.id === currentLayer?.id ? state.sam3 : state.layerSam3.get(layer.id);
+                    const layerComputed = layerSam3State?.computedFrames;
+                    const layerInComputed = Array.isArray(layerComputed) && layerComputed.length
+                        ? layerComputed.includes(state.frame)
+                        : Number(layerSam3State?.frame) === Number(state.frame) && Boolean(layerSam3State?.frameReady);
+                    const sam3FrameNotComputed = effectiveLayer.type === "sam3" && !layerSam3State?.trackReady && !layerInComputed;
+                    const suppressLocalBecauseClean = clean && preview.has_layer_masks && !sam3FrameNotComputed;
 
                     if (clean && serverImg?.naturalWidth) {
                         maskCtx.drawImage(serverImg, 0, 0, workW, workH);
-                    } else if (!(clean && preview.has_layer_masks)) {
+                    } else if (!suppressLocalBecauseClean) {
                         if (layer.id === currentLayer?.id) {
-                            const activeBaseImg = preview.layerMaskImages?.get(layer.id)
-                                || (state.serverSingleLayerId === layer.id ? (preview.editBaseImage || preview.rawMaskImage || preview.maskImage) : null);
-                            if (inherits && activeBaseImg?.naturalWidth) {
+                            const layerKey = `${layer.id}:${layerMode === "static" ? "__static__" : String(state.frame)}`;
+                            const savedLayerRefined = (!mismatchBlocked && !refinementFailed && !state.resetBlank && (layerMode !== "sam3" || !inherits))
+                                ? state.serverRefinedFrames.get(layerKey)
+                                : null;
+                            const layerRefinedMatch = Boolean(
+                                savedLayerRefined
+                                && (layerMode === "static" || Boolean(bucket?.inherit) === Boolean(savedLayerRefined.inherit))
+                                && localEvents.length >= savedLayerRefined.baseCount
+                                && JSON.stringify(localEvents.slice(0, savedLayerRefined.baseCount)) === savedLayerRefined.prefixJson
+                                && (serverImg?.naturalWidth || preview.rawMaskImage?.naturalWidth || preview.maskImage?.naturalWidth)
+                            );
+                            const ebEntry = preview.layerEditBaseImages?.get(layer.id);
+                            const activeBaseImg = ebEntry === "zero"
+                                ? null
+                                : (ebEntry || preview.layerMaskImages?.get(layer.id)
+                                    || (state.serverSingleLayerId === layer.id ? (preview.editBaseImage || preview.rawMaskImage || preview.maskImage) : null));
+                            if (layerRefinedMatch) {
+                                const refinedImg = serverImg?.naturalWidth ? serverImg : (preview.rawMaskImage || preview.maskImage);
+                                if (refinedImg?.naturalWidth) maskCtx.drawImage(refinedImg, 0, 0, workW, workH);
+                            } else if (inherits && activeBaseImg?.naturalWidth) {
                                 maskCtx.drawImage(activeBaseImg, 0, 0, workW, workH);
                             }
-                            for (const event of localEvents) {
+                            const replayEvents = layerRefinedMatch ? localEvents.slice(savedLayerRefined.baseCount) : localEvents;
+                            for (const event of replayEvents) {
                                 if (isOutlineRect(event)) {
                                     if (draft) deferredOutlines.push(event);
                                 } else {
@@ -3350,7 +3401,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                             }
                             if (state.penPath.length >= 2) {
                                 const penPreviewPoints = flattenPenPath(state.penPath, { closed: true });
-                                if (penPreviewPoints.length >= 3) drawEvent(maskCtx, { type: "polygon", mode: "add", points: penPreviewPoints }, maskBox, true);
+                                if (penPreviewPoints.length >= 3) drawEvent(maskCtx, { type: "polygon", mode: state.penErase ? "erase" : "add", points: penPreviewPoints }, maskBox, true);
                             }
                         } else if (serverImg?.naturalWidth && (effectiveLayer.type === "sam3" || (effectiveLayer.type === "optical_flow" && parseEvents(effectiveLayer.frames?.[String(state.frame)]).length === 0))) {
                             maskCtx.drawImage(serverImg, 0, 0, workW, workH);
@@ -3359,6 +3410,10 @@ export function createUniversalMaskEditor(node, options = {}) {
                             }
                         } else if (effectiveLayer.type !== "sam3") {
                             for (const event of layerEventsFor(effectiveLayer)) {
+                                if (!isOutlineRect(event)) drawEvent(maskCtx, event, maskBox, true);
+                            }
+                        } else if (sam3FrameNotComputed) {
+                            for (const event of parseEvents(effectiveLayer.frames?.[String(state.frame)])) {
                                 if (!isOutlineRect(event)) drawEvent(maskCtx, event, maskBox, true);
                             }
                         }
@@ -3425,14 +3480,16 @@ export function createUniversalMaskEditor(node, options = {}) {
                     drawEvent(ctx, outlineEvent, box, state.view === "mask", { outlineOnly: true });
                 }
             } else {
-                const savedRefined = (draft && !inherits && !otherLayersActive && !mismatchBlocked && !refinementFailed && !state.resetBlank)
-                    ? state.serverRefinedFrames.get(layerMode === "static" ? "__static__" : String(state.frame))
+                const activeRefKey = `${currentLayer?.id || "layer-1"}:${layerMode === "static" ? "__static__" : String(state.frame)}`;
+                const legacyRefKey = layerMode === "static" ? "__static__" : String(state.frame);
+                const savedRefined = (draft && !otherLayersActive && !mismatchBlocked && !refinementFailed && !state.resetBlank && (layerMode !== "sam3" || !inherits))
+                    ? (state.serverRefinedFrames.get(activeRefKey) || state.serverRefinedFrames.get(legacyRefKey))
                     : null;
                 const refinedMatch = Boolean(
                     savedRefined
+                    && (layerMode === "static" || Boolean(bucket?.inherit) === Boolean(savedRefined.inherit))
                     && localEvents.length >= savedRefined.baseCount
                     && JSON.stringify(localEvents.slice(0, savedRefined.baseCount)) === savedRefined.prefixJson
-                    && !localEvents.slice(savedRefined.baseCount).some(isOutlineRect)
                     && (preview.rawMaskImage?.naturalWidth || preview.maskImage?.naturalWidth)
                 );
 
@@ -3444,10 +3501,10 @@ export function createUniversalMaskEditor(node, options = {}) {
                 } else if (draft) {
                     if (otherLayersActive && currentLayer?.id && state.serverActiveLayerId && currentLayer.id !== state.serverActiveLayerId) {
                         baseline = preview.rawMaskImage || preview.maskImage || preview.editBaseImage;
-                    } else if (inherits || otherLayersActive) {
-                        baseline = preview.editBaseImage || preview.rawMaskImage || preview.maskImage;
                     } else if (refinedMatch) {
                         baseline = preview.rawMaskImage || preview.maskImage;
+                    } else if (inherits || otherLayersActive) {
+                        baseline = preview.editBaseImage || preview.rawMaskImage || preview.maskImage;
                     } else {
                         baseline = null;
                     }
@@ -3504,7 +3561,8 @@ export function createUniversalMaskEditor(node, options = {}) {
                 }
                 if (state.penPath.length >= 2 && activeEnabled) {
                     const penPreviewPoints = flattenPenPath(state.penPath, { closed: true });
-                    if (penPreviewPoints.length >= 3) drawEvent(maskCtx, { type: "polygon", mode: activeBlend === "subtract" ? "erase" : "add", points: penPreviewPoints }, maskBox, true);
+                    const penMode = activeBlend === "subtract" ? "erase" : (state.penErase ? "erase" : "add");
+                    if (penPreviewPoints.length >= 3) drawEvent(maskCtx, { type: "polygon", mode: penMode, points: penPreviewPoints }, maskBox, true);
                 }
                 if (state.view !== "source") {
                     const maskOnly = state.view === "mask";
@@ -3567,7 +3625,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             ctx.globalAlpha = active ? 1 : .65;
             ctx.font = "bold 12px sans-serif";
             if (onPrimaryFrame) {
-                if (!pointPrompt.points && frameNeedsDraft(state.frame)) {
+                if (Number(pointPrompt.w) > 0 && Number(pointPrompt.h) > 0 && frameNeedsDraft(state.frame)) {
                     const x = box.offsetX + pointPrompt.x * box.drawnWidth;
                     const y = box.offsetY + pointPrompt.y * box.drawnHeight;
                     ctx.strokeStyle = "#fff"; ctx.fillStyle = "#fff";
@@ -3648,7 +3706,8 @@ export function createUniversalMaskEditor(node, options = {}) {
             setStatus(mode === "sam_remove" ? "Кликните по лишней области активного объекта." : mode === "sam_add" ? "Кликните по пропущенной части активного объекта." : "Кликните по объекту, чтобы добавить его к общей маске. Трекинг запускается отдельно.");
             return;
         }
-        setStatus(mode === "pen" ? "Перо: клик — угол, перетаскивание — кривая Безье; клик по первой точке, двойной клик или Enter — замкнуть; Backspace — шаг назад." : mode === "rect" ? (sam3Mode() ? "SAM3: обведите объект рамкой, затем нажмите «Рассчитать кадр»." : state.grabcut ? state.refineMethod === "sam3" ? "SAM3: обведите объект близко к границам, затем нажмите «Рассчитать маску»." : "GrabCut: обведите объект и немного фона, затем нажмите «Рассчитать маску»." : "Прямоугольник: протяните область для маски.") : mode === "erase" ? "Ластик: стирает зелёную маску; правка сохранится для повторного трекинга." : "Кисть: добавляет область в маску; правка сохранится для повторного трекинга.");
+        setStatus(mode === "pen" ? `Перо (${state.penErase ? "вырезание" : "добавление"}): клик — угол, перетаскивание — кривая Безье; клик по первой точке, двойной клик или Enter — замкнуть; Backspace — шаг назад.` : mode === "rect" ? (sam3Mode() ? (state.grabcut ? "SAM3: обведите объект рамкой, затем нажмите «Рассчитать кадр»." : "Прямоугольник (обычный): добавляет прямоугольную область поверх маски SAM3.") : state.grabcut ? state.refineMethod === "sam3" ? "SAM3: обведите объект близко к границам, затем нажмите «Рассчитать маску»." : "GrabCut: обведите объект и немного фона, затем нажмите «Рассчитать маску»." : "Прямоугольник: протяните область для маски.") : mode === "erase" ? "Ластик: стирает зелёную маску; правка сохранится для повторного трекинга." : "Кисть: добавляет область в маску; правка сохранится для повторного трекинга.");
+        updateRefineControls();
     }
 
     function syncConfiguredToolState({ resetLegacy = false } = {}) {
@@ -3701,11 +3760,13 @@ export function createUniversalMaskEditor(node, options = {}) {
             edit_base: item.edit_base || item.editBase || item.edit_base_descriptor,
             has_layer_masks: Boolean(item.has_layer_masks),
             ...(item.layer_masks && typeof item.layer_masks === "object" ? { layer_masks: item.layer_masks } : {}),
+            ...(item.layer_edit_bases && typeof item.layer_edit_bases === "object" ? { layer_edit_bases: item.layer_edit_bases } : {}),
             ...(item.sourceImage ? { sourceImage: item.sourceImage } : {}),
             ...(item.maskImage ? { maskImage: item.maskImage } : {}),
             ...(item.rawMaskImage ? { rawMaskImage: item.rawMaskImage } : {}),
             ...(item.editBaseImage ? { editBaseImage: item.editBaseImage } : {}),
             ...(item.layerMaskImages ? { layerMaskImages: item.layerMaskImages } : {}),
+            ...(item.layerEditBaseImages ? { layerEditBaseImages: item.layerEditBaseImages } : {}),
         };
     }
 
@@ -3743,6 +3804,19 @@ export function createUniversalMaskEditor(node, options = {}) {
                 }
             }
         }
+        const layerEditBaseImages = descriptor.layerEditBaseImages instanceof Map ? new Map(descriptor.layerEditBaseImages) : new Map();
+        if (descriptor.layer_edit_bases && typeof descriptor.layer_edit_bases === "object") {
+            for (const [layerId, ebDesc] of Object.entries(descriptor.layer_edit_bases)) {
+                if (!layerEditBaseImages.has(layerId)) {
+                    if (ebDesc === "zero") {
+                        layerEditBaseImages.set(layerId, "zero");
+                    } else if (ebDesc) {
+                        const ebImg = await loadImage(ebDesc, `layer_eb:${layerId}:${frame}`);
+                        if (ebImg) layerEditBaseImages.set(layerId, ebImg);
+                    }
+                }
+            }
+        }
         if (generation !== state.loadGeneration || expectedSource !== (state.source?.fingerprint || state.sourceGeneration)) {
             if (!prefetch) diagnostics.record("frame.discarded", { frame, generation });
             return null;
@@ -3759,6 +3833,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             edit_base: descriptor.edit_base,
             has_layer_masks: Boolean(descriptor.has_layer_masks),
             ...(layerMaskImages.size ? { layerMaskImages } : {}),
+            ...(layerEditBaseImages.size ? { layerEditBaseImages } : {}),
         });
         if (!prefetch && frame === state.frame) state.missingFrame = false;
         if (!prefetch && frame === state.frame) {
@@ -3794,8 +3869,9 @@ export function createUniversalMaskEditor(node, options = {}) {
                 ...(rawMask ? { raw_mask: rawMask } : {}),
                 ...(allowMask && item.has_layer_masks ? { has_layer_masks: true } : {}),
                 ...(allowMask && item.layer_masks && typeof item.layer_masks === "object" ? { layer_masks: clone(item.layer_masks) } : {}),
+                ...(allowMask && item.layer_edit_bases && typeof item.layer_edit_bases === "object" ? { layer_edit_bases: clone(item.layer_edit_bases) } : {}),
             };
-            if (!allowMask) for (const key of ["mask_url", "maskDescriptor", "raw_mask", "rawMask", "raw_mask_url", "edit_base_descriptor", "editBase", "edit_base", "has_layer_masks", "layer_masks", "layerMaskImages"]) delete descriptor[key];
+            if (!allowMask) for (const key of ["mask_url", "maskDescriptor", "raw_mask", "rawMask", "raw_mask_url", "edit_base_descriptor", "editBase", "edit_base", "has_layer_masks", "layer_masks", "layerMaskImages", "layer_edit_bases", "layerEditBaseImages"]) delete descriptor[key];
             state.frameItems.set(frame, descriptor);
         }
         const previews = Array.isArray(output.universal_mask_preview) ? output.universal_mask_preview : [];
@@ -3805,6 +3881,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             const rawMask = allowMask ? (item.raw_mask || item.rawMask || item.raw_mask_url || existing.raw_mask || existing.rawMask || existing.raw_mask_url) : null;
             const editBase = allowMask ? (item.edit_base || item.editBase || item.edit_base_descriptor || existing.edit_base || existing.editBase || existing.edit_base_descriptor || null) : null;
             const layerMasks = allowMask ? (item.layer_masks && typeof item.layer_masks === "object" ? item.layer_masks : existing.layer_masks) : null;
+            const layerEditBases = allowMask ? (item.layer_edit_bases && typeof item.layer_edit_bases === "object" ? item.layer_edit_bases : existing.layer_edit_bases) : null;
             const hasLayerMasks = allowMask ? Boolean(item.has_layer_masks || existing.has_layer_masks) : false;
             const descriptor = {
                 ...existing,
@@ -3815,30 +3892,166 @@ export function createUniversalMaskEditor(node, options = {}) {
                 ...(rawMask ? { raw_mask: rawMask } : {}),
                 ...(hasLayerMasks ? { has_layer_masks: true } : {}),
                 ...(layerMasks && typeof layerMasks === "object" ? { layer_masks: clone(layerMasks) } : {}),
+                ...(layerEditBases && typeof layerEditBases === "object" ? { layer_edit_bases: clone(layerEditBases) } : {}),
             };
-            if (!allowMask) for (const key of ["mask_url", "maskDescriptor", "raw_mask", "rawMask", "raw_mask_url", "edit_base_descriptor", "editBase", "edit_base", "has_layer_masks", "layer_masks", "layerMaskImages"]) delete descriptor[key];
+            if (!allowMask) for (const key of ["mask_url", "maskDescriptor", "raw_mask", "rawMask", "raw_mask_url", "edit_base_descriptor", "editBase", "edit_base", "has_layer_masks", "layer_masks", "layerMaskImages", "layer_edit_bases", "layerEditBaseImages"]) delete descriptor[key];
             state.frameItems.set(frame, descriptor);
         }
     }
 
-    function applyFramePatch(patch) {
+    function applyFramePatch(patch, rawMeta = null) {
         if (patch?.keep_existing_mask) return;
-        // Keep the original source descriptors and decoded images. Drop
-        // masks from the previous selection/track, including on other frames.
+        const activeId = String(rawMeta?.active_layer_id || activeLayer()?.id || "");
+        const prevSingleId = String(state.serverSingleLayerId || "");
+        const computedRaw = Array.isArray(rawMeta?.sam3?.computed_frames) ? rawMeta.sam3.computed_frames : [patch.frame];
+        const computedSet = new Set(computedRaw.map((v) => Math.max(0, Math.round(number(v, 0)))));
+        computedSet.add(Number(patch.frame));
+        const preservedSet = new Set(Array.isArray(patch?.preserved_layers) ? patch.preserved_layers.map(String) : []);
+        const isMultiLayerMeta = Boolean(
+            patch?.has_layer_masks
+            || rawMeta?.has_per_layer_masks
+            || (Array.isArray(rawMeta?.layers) && rawMeta.layers.length > 1)
+            || currentLayers().length > 1
+        );
+
         state.loadGeneration += 1;
         for (const [frame, item] of state.frameItems) {
-            const nextItem = {
-                source: item.source || item,
-                mask: frame === patch.frame ? patch.mask : null,
-                edit_base: frame === patch.frame ? patch.edit_base : null,
-            };
-            if (frame === patch.frame && patch.raw_mask) nextItem.raw_mask = patch.raw_mask;
-            if (frame === patch.frame && patch.has_layer_masks) nextItem.has_layer_masks = true;
-            if (frame === patch.frame && patch.layer_masks && typeof patch.layer_masks === "object") nextItem.layer_masks = clone(patch.layer_masks);
-            state.frameItems.set(frame, nextItem);
+            const hadMultiLayer = Boolean(
+                item.has_layer_masks
+                || (item.layer_masks && typeof item.layer_masks === "object")
+                || (item.layer_edit_bases && typeof item.layer_edit_bases === "object")
+            );
+            const promotedSingleMask = !hadMultiLayer && prevSingleId && prevSingleId !== activeId
+                ? (item.raw_mask || item.mask || null)
+                : null;
+            if (frame === patch.frame) {
+                const nextItem = {
+                    source: item.source || item,
+                    mask: patch.mask,
+                    edit_base: patch.edit_base,
+                };
+                if (patch.raw_mask) nextItem.raw_mask = patch.raw_mask;
+                if (patch.has_layer_masks || item.has_layer_masks) nextItem.has_layer_masks = true;
+                const mergedLayerMasks = {};
+                if (item.layer_masks && typeof item.layer_masks === "object") {
+                    for (const [lid, desc] of Object.entries(item.layer_masks)) {
+                        if (preservedSet.has(lid) && !(patch.layer_masks && Object.prototype.hasOwnProperty.call(patch.layer_masks, lid))) {
+                            mergedLayerMasks[lid] = clone(desc);
+                        }
+                    }
+                }
+                if (promotedSingleMask && preservedSet.has(prevSingleId) && !mergedLayerMasks[prevSingleId]) {
+                    mergedLayerMasks[prevSingleId] = clone(promotedSingleMask);
+                }
+                if (patch.layer_masks && typeof patch.layer_masks === "object") {
+                    for (const [lid, desc] of Object.entries(patch.layer_masks)) {
+                        mergedLayerMasks[lid] = clone(desc);
+                    }
+                }
+                if (Object.keys(mergedLayerMasks).length || nextItem.has_layer_masks) {
+                    nextItem.layer_masks = mergedLayerMasks;
+                }
+                const mergedLayerEditBases = {};
+                if (item.layer_edit_bases && typeof item.layer_edit_bases === "object") {
+                    for (const [lid, desc] of Object.entries(item.layer_edit_bases)) {
+                        if (lid !== activeId) mergedLayerEditBases[lid] = clone(desc);
+                    }
+                }
+                if (!hadMultiLayer && prevSingleId && prevSingleId !== activeId && item.edit_base && !mergedLayerEditBases[prevSingleId]) {
+                    mergedLayerEditBases[prevSingleId] = clone(item.edit_base);
+                }
+                if (patch.layer_edit_bases && typeof patch.layer_edit_bases === "object") {
+                    for (const [lid, desc] of Object.entries(patch.layer_edit_bases)) {
+                        mergedLayerEditBases[lid] = clone(desc);
+                    }
+                }
+                if (Object.keys(mergedLayerEditBases).length) {
+                    nextItem.layer_edit_bases = mergedLayerEditBases;
+                }
+                state.frameItems.set(frame, nextItem);
+            } else if (hadMultiLayer || isMultiLayerMeta) {
+                const nextItem = {
+                    source: item.source || item,
+                    mask: null,
+                    edit_base: null,
+                };
+                if (hadMultiLayer) {
+                    nextItem.has_layer_masks = true;
+                    const keptMasks = item.layer_masks && typeof item.layer_masks === "object" ? clone(item.layer_masks) : {};
+                    if (activeId && !computedSet.has(frame)) delete keptMasks[activeId];
+                    nextItem.layer_masks = keptMasks;
+                    if (item.layer_edit_bases && typeof item.layer_edit_bases === "object") {
+                        const keptBases = clone(item.layer_edit_bases);
+                        if (activeId && !computedSet.has(frame)) delete keptBases[activeId];
+                        if (Object.keys(keptBases).length) nextItem.layer_edit_bases = keptBases;
+                    }
+                } else if (promotedSingleMask) {
+                    nextItem.has_layer_masks = true;
+                    nextItem.layer_masks = { [prevSingleId]: clone(promotedSingleMask) };
+                    if (item.edit_base) nextItem.layer_edit_bases = { [prevSingleId]: clone(item.edit_base) };
+                }
+                state.frameItems.set(frame, nextItem);
+            } else if (computedSet.has(frame) && item.mask) {
+                state.frameItems.set(frame, item);
+            } else {
+                state.frameItems.set(frame, {
+                    source: item.source || item,
+                    mask: null,
+                    edit_base: null,
+                });
+            }
         }
         for (const [frame, preview] of state.previews) {
-            state.previews.set(frame, { sourceImage: preview.sourceImage, lastUsed: preview.lastUsed });
+            if (frame !== patch.frame && !isMultiLayerMeta && !preview.has_layer_masks && computedSet.has(frame) && preview.maskImage) {
+                continue;
+            }
+            const nextPreview = { sourceImage: preview.sourceImage, lastUsed: preview.lastUsed };
+            const promotedPreviewMask = !preview.has_layer_masks && !(preview.layerMaskImages instanceof Map)
+                && prevSingleId && prevSingleId !== activeId
+                ? (preview.rawMaskImage || preview.maskImage || null)
+                : null;
+            if (preview.has_layer_masks || preview.layerMaskImages instanceof Map || (isMultiLayerMeta && promotedPreviewMask)) {
+                if (frame === patch.frame) {
+                    const keptImgs = new Map();
+                    if (preview.layerMaskImages instanceof Map && preservedSet.size) {
+                        for (const lid of preservedSet) {
+                            if (lid !== activeId && preview.layerMaskImages.has(lid)) keptImgs.set(lid, preview.layerMaskImages.get(lid));
+                        }
+                    }
+                    if (promotedPreviewMask && preservedSet.has(prevSingleId) && !keptImgs.has(prevSingleId)) {
+                        keptImgs.set(prevSingleId, promotedPreviewMask);
+                    }
+                    if (keptImgs.size) nextPreview.layerMaskImages = keptImgs;
+                    const keptBaseImgs = new Map();
+                    if (preview.layerEditBaseImages instanceof Map) {
+                        for (const [lid, img] of preview.layerEditBaseImages) {
+                            if (lid !== activeId) keptBaseImgs.set(lid, img);
+                        }
+                    }
+                    if (promotedPreviewMask && preview.editBaseImage && !keptBaseImgs.has(prevSingleId)) {
+                        keptBaseImgs.set(prevSingleId, preview.editBaseImage);
+                    }
+                    if (keptBaseImgs.size) nextPreview.layerEditBaseImages = keptBaseImgs;
+                    if (patch.has_layer_masks || preview.has_layer_masks) nextPreview.has_layer_masks = true;
+                } else {
+                    nextPreview.has_layer_masks = true;
+                    if (preview.layerMaskImages instanceof Map) {
+                        const keptImgs = new Map(preview.layerMaskImages);
+                        if (activeId && !computedSet.has(frame)) keptImgs.delete(activeId);
+                        if (keptImgs.size) nextPreview.layerMaskImages = keptImgs;
+                    } else if (promotedPreviewMask) {
+                        nextPreview.layerMaskImages = new Map([[prevSingleId, promotedPreviewMask]]);
+                    }
+                    if (preview.layerEditBaseImages instanceof Map) {
+                        const keptBaseImgs = new Map(preview.layerEditBaseImages);
+                        if (activeId && !computedSet.has(frame)) keptBaseImgs.delete(activeId);
+                        if (keptBaseImgs.size) nextPreview.layerEditBaseImages = keptBaseImgs;
+                    } else if (promotedPreviewMask && preview.editBaseImage) {
+                        nextPreview.layerEditBaseImages = new Map([[prevSingleId, preview.editBaseImage]]);
+                    }
+                }
+            }
+            state.previews.set(frame, nextPreview);
         }
     }
 
@@ -3981,7 +4194,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         state.pendingPromptId = null;
         state.pendingRequestKind = "";
         state.refinementBusy = false;
-        if (framePatch) applyFramePatch(framePatch);
+        if (framePatch) applyFramePatch(framePatch, rawMeta);
         else clearPreviewCaches();
         state.previewStale = false;
         state.resetBlank = false;
@@ -4026,6 +4239,9 @@ export function createUniversalMaskEditor(node, options = {}) {
                 const layerId = String(item.id || "");
                 if (item.enabled !== false) {
                     state.layerMaskFlags.set(layerId, Boolean(item.has_mask));
+                } else {
+                    state.layerMaskFlags.delete(layerId);
+                    state.serverLayerSignatures.delete(layerId);
                 }
                 const localLayer = layers.find((entry) => entry.id === layerId);
                 if (localLayer?.type === "sam3" && item.sam3 && typeof item.sam3 === "object") {
@@ -4072,32 +4288,54 @@ export function createUniversalMaskEditor(node, options = {}) {
         state.serverActiveLayerId = String(rawMeta?.active_layer_id || activeLayer()?.id || "");
         if (!state.refinementError && state.metadata.has_mask) {
             const isRefineRect = (ev) => Boolean(ev && ev.type === "rect" && ev.mode !== "erase" && ev.refine);
-            if (!framePatch) state.serverRefinedFrames.clear();
-            if (!framePatch && safeMode(node, documentState) === "static") {
-                const allEvents = Object.keys(documentState.frames || {})
-                    .sort((a, b) => Number(a) - Number(b))
-                    .flatMap((key) => parseEvents(documentState.frames[key]));
-                if (allEvents.some(isRefineRect)) {
-                    state.serverRefinedFrames.set("__static__", {
-                        baseCount: allEvents.length,
-                        prefixJson: JSON.stringify(allEvents),
-                    });
+            const activeLayerId = String(rawMeta?.active_layer_id || activeLayer()?.id || "layer-1");
+            const storeRefinedForLayer = (lid, lType, framesObj, onlyFrameKey = null) => {
+                if (lType === "static") {
+                    if (onlyFrameKey !== null) return;
+                    const allEvents = Object.keys(framesObj || {})
+                        .sort((a, b) => Number(a) - Number(b))
+                        .flatMap((key) => parseEvents(framesObj[key]));
+                    if (allEvents.some(isRefineRect)) {
+                        state.serverRefinedFrames.set(`${lid}:__static__`, {
+                            baseCount: allEvents.length,
+                            prefixJson: JSON.stringify(allEvents),
+                            inherit: false,
+                        });
+                        if (lid === activeLayerId) {
+                            state.serverRefinedFrames.set("__static__", {
+                                baseCount: allEvents.length,
+                                prefixJson: JSON.stringify(allEvents),
+                                inherit: false,
+                            });
+                        }
+                    }
+                    return;
                 }
-            } else {
-                const entries = framePatch
-                    ? [[String(framePatch.frame), documentState.frames?.[String(framePatch.frame)]]]
-                    : Object.entries(documentState.frames || {});
+                const entries = onlyFrameKey !== null
+                    ? [[String(onlyFrameKey), framesObj?.[String(onlyFrameKey)]]]
+                    : Object.entries(framesObj || {});
                 for (const [key, bucket] of entries) {
                     const evs = parseEvents(bucket);
+                    const fullKey = `${lid}:${String(key)}`;
                     if (evs.some(isRefineRect)) {
-                        state.serverRefinedFrames.set(String(key), {
-                            baseCount: evs.length,
-                            prefixJson: JSON.stringify(evs),
-                        });
-                    } else if (framePatch) {
-                        state.serverRefinedFrames.delete(String(key));
+                        const rec = { baseCount: evs.length, prefixJson: JSON.stringify(evs), inherit: Boolean(bucket?.inherit) };
+                        state.serverRefinedFrames.set(fullKey, rec);
+                        if (lid === activeLayerId) state.serverRefinedFrames.set(String(key), rec);
+                    } else if (onlyFrameKey !== null) {
+                        state.serverRefinedFrames.delete(fullKey);
+                        if (lid === activeLayerId) state.serverRefinedFrames.delete(String(key));
                     }
                 }
+            };
+            if (!framePatch) {
+                state.serverRefinedFrames.clear();
+                for (const layer of currentLayers()) {
+                    if (layer.enabled === false) continue;
+                    const fObj = layer.id === activeLayer()?.id ? documentState.frames : layer.frames;
+                    storeRefinedForLayer(layer.id, layer.id === activeLayer()?.id ? safeMode(node, documentState) : layer.type, fObj, null);
+                }
+            } else {
+                storeRefinedForLayer(activeLayerId, safeMode(node, documentState), documentState.frames, framePatch.frame);
             }
         } else if (!framePatch) {
             state.serverRefinedFrames.clear();
@@ -4153,11 +4391,12 @@ export function createUniversalMaskEditor(node, options = {}) {
     }
 
     function addEvent(event, label = "Изменение") {
+        state.lastEditWarned = false;
         if (state.mismatchBlocked) { setStatus("Источник не совпадает с сохранённой маской. Примите новый клип или восстановите прежний источник.", "warn"); return false; }
         const events = eventsAt(state.frame, true, event);
         if (events.length >= MAX_EVENTS || totalPoints() + (event.points?.length || 0) > MAX_TOTAL_POINTS) { setStatus("Лимит правок достигнут: отмените или очистите кадр.", "warn"); return false; }
         if (event.points && event.points.length > MAX_POINTS_PER_STROKE) event.points = event.points.slice(0, MAX_POINTS_PER_STROKE);
-        const isSam3Seed = sam3Mode() && event?.type === "rect";
+        const isSam3Seed = sam3Mode() && event?.type === "rect" && Boolean(event.refine || event.refine_method === "sam3" || event.sam3_prompt);
         if (isSam3Seed) {
             const hasAnyLegacySam3Box = Object.keys(documentState.frames || {}).some((key) => parseEvents(documentState.frames[key]).some(isSam3Box));
             if (sam3Objects().length || hasAnyLegacySam3Box) {
@@ -4185,6 +4424,13 @@ export function createUniversalMaskEditor(node, options = {}) {
         state.refinementError = "";
         pushHistory(label); commit({ markDirty: true }); updateReadouts(); updateActionAvailability(); draw();
         if (sam3Mode() && !isSam3Seed) invalidateSam3({ track: true, reason: "Покадровая правка требует повторного трекинга." });
+        if (event?.mode === "erase" && (activeLayer()?.blend || "add") === "add" && hasOtherEnabledLayers()) {
+            const emptyOwnLayer = events.length === 1 && bucket.inherit !== true && !(sam3Mode() && hasSam3Seed(state.frame));
+            if (emptyOwnLayer) {
+                state.lastEditWarned = true;
+                setStatus(`Ластик стирает только активный слой «${activeLayer()?.name || ""}». Чтобы вырезать из других слоёв, нажмите «− Вырез» или переключите режим слоя на «−».`, "warn");
+            }
+        }
         diagnostics.record("mask.edit", { type: event.type, mode: event.mode, refine: Boolean(event.refine), refineMethod: event.refine ? event.refine_method || "grabcut" : undefined, points: event.points?.length || 0 }); return true;
     }
 
@@ -4255,10 +4501,8 @@ export function createUniversalMaskEditor(node, options = {}) {
         const coord = [Number(point.x.toFixed(6)), Number(point.y.toFixed(6))];
         const label = tool === "sam_remove" ? 0 : 1;
         if (!append || Number(target.frame) === state.frame) {
-            if (!target?.points) {
-                setStatus("Для точек «+» и «−» выберите объект, созданный прицелом.", "warn");
-                return false;
-            }
+            if (!Array.isArray(target.points)) target.points = [];
+            if (!Array.isArray(target.labels)) target.labels = [];
             target.points.push(coord);
             target.labels.push(label);
             objects[active] = target;
@@ -4324,10 +4568,20 @@ export function createUniversalMaskEditor(node, options = {}) {
                 if (!refs.length) delete objects[object].refinements;
                 removeObject = false;
             } else {
-                const { points, labels } = objects[object];
+                const points = Array.isArray(objects[object].points) ? objects[object].points : [];
+                const labels = Array.isArray(objects[object].labels) ? objects[object].labels : [];
                 points.splice(nearest.index, 1);
                 labels.splice(nearest.index, 1);
-                removeObject = !labels.includes(1);
+                const hasBox = Number(objects[object].w) > 0 && Number(objects[object].h) > 0;
+                if (hasBox) {
+                    if (!points.length) {
+                        delete objects[object].points;
+                        delete objects[object].labels;
+                    }
+                    removeObject = false;
+                } else {
+                    removeObject = !labels.includes(1);
+                }
             }
         } else {
             if (state.view === "source") return;
@@ -4370,10 +4624,11 @@ export function createUniversalMaskEditor(node, options = {}) {
         if (!canClosePenPath(state.penPath)) { state.penPath = []; draw(); return; }
         const points = flattenPenPath(state.penPath, { closed: true });
         if (points.length < 3) { state.penPath = []; draw(); return; }
-        const accepted = addEvent({ type: "polygon", mode: "add", points }, "Контур пером добавлен");
+        const penMode = state.penErase ? "erase" : "add";
+        const accepted = addEvent({ type: "polygon", mode: penMode, points }, state.penErase ? "Контур пером (вычитание)" : "Контур пером добавлен");
         state.penPath = [];
-        if (accepted) {
-            setStatus(`Контур пером сохранён на кадре ${state.frame + 1}. Нажмите «${sam3Mode() ? "Отследить видео" : "Рассчитать маску"}», чтобы проверить результат.`, "dirty");
+        if (accepted && !state.lastEditWarned) {
+            setStatus(`Контур пером (${state.penErase ? "вырезание" : "добавление"}) сохранён на кадре ${state.frame + 1}. Нажмите «${sam3Mode() ? "Отследить видео" : "Рассчитать маску"}», чтобы проверить результат.`, "dirty");
         }
         draw();
     }
@@ -4390,7 +4645,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         }
         if (active.type === "stroke" && active.points.length) {
             const accepted = addEvent(active, active.mode === "erase" ? "Ластик" : "Кисть");
-            if (accepted) {
+            if (accepted && !state.lastEditWarned) {
                 setStatus(`Правка сохранена на кадре ${state.frame + 1}. Нажмите «${sam3Mode() ? "Отследить видео" : "Рассчитать маску"}», чтобы проверить результат.`, "dirty");
             }
         } else if (active.type === "rect" && state.ghost) {
@@ -4441,7 +4696,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             event.preventDefault?.(); draw(); return;
         }
         state.active = { pointerId: event.pointerId, type: state.mode === "rect" ? "rect" : "stroke", mode: state.mode === "erase" ? "erase" : "add", radius: number(brushInput.value, .035), points: [[Number(point.x.toFixed(6)), Number(point.y.toFixed(6))]], start: point };
-        const rectangleSeed = sam3Mode() || state.grabcut;
+        const rectangleSeed = Boolean(state.grabcut);
         state.ghost = state.active.type === "stroke" ? state.active : { type: "rect", mode: "add", x: point.x, y: point.y, w: 0, h: 0, refine: rectangleSeed, ...(rectangleSeed ? { refine_method: sam3Mode() ? "sam3" : state.refineMethod } : {}) };
         canvas.setPointerCapture?.(event.pointerId); event.preventDefault?.(); draw();
     });
@@ -4478,7 +4733,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         const point = pointFromEvent(event); if (!point) return;
         if (state.active.type === "sam_click") { if (Math.hypot(event.clientX - state.active.clientX, event.clientY - state.active.clientY) > 5) state.active.moved = true; return; }
         if (state.active.type === "stroke") { const previous = state.active.points.at(-1); if ((!previous || Math.hypot(point.x - previous[0], point.y - previous[1]) > .002) && state.active.points.length < MAX_POINTS_PER_STROKE) { state.active.points.push([Number(point.x.toFixed(6)), Number(point.y.toFixed(6))]); state.ghost = state.active; draw(); } }
-        else { const x = Math.min(state.active.start.x, point.x), y = Math.min(state.active.start.y, point.y); const rectangleSeed = sam3Mode() || state.grabcut; state.ghost = { type: "rect", mode: "add", x, y, w: Math.abs(point.x - state.active.start.x), h: Math.abs(point.y - state.active.start.y), refine: rectangleSeed, ...(rectangleSeed ? { refine_method: sam3Mode() ? "sam3" : state.refineMethod } : {}) }; draw(); }
+        else { const x = Math.min(state.active.start.x, point.x), y = Math.min(state.active.start.y, point.y); const rectangleSeed = Boolean(state.grabcut); state.ghost = { type: "rect", mode: "add", x, y, w: Math.abs(point.x - state.active.start.x), h: Math.abs(point.y - state.active.start.y), refine: rectangleSeed, ...(rectangleSeed ? { refine_method: sam3Mode() ? "sam3" : state.refineMethod } : {}) }; draw(); }
     });
     canvas.addEventListener("pointerup", finishPointer); canvas.addEventListener("pointercancel", cancelGesture);
     canvas.addEventListener("pointerleave", () => {
@@ -4567,13 +4822,23 @@ export function createUniversalMaskEditor(node, options = {}) {
         refineMethod.value = state.refineMethod;
         refine.textContent = "Выделять объект";
         refine.setAttribute("aria-pressed", String(state.grabcut));
-        setTooltip(refine, modeIsSam3 ? "SAM3: прямоугольник задаёт объект для выделения. После расчёта кисть и ластик исправляют маску текущего кадра." : state.grabcut
+        setTooltip(refine, modeIsSam3 ? (state.grabcut
+            ? "SAM3: прямоугольник задаёт объект для выделения. Нажмите, чтобы переключить на обычный геометрический прямоугольник."
+            : "Выключено: прямоугольник рисует обычную геометрическую область поверх маски SAM3.") : state.grabcut
             ? state.refineMethod === "sam3" ? "SAM3: обведите объект близко к границам и нажмите «Рассчитать маску»." : "GrabCut: обведите объект с небольшим запасом фона и нажмите «Рассчитать маску»."
             : "Выключено: прямоугольник станет обычной прямоугольной маской.");
-        refine.style.display = modeIsSam3 ? "none" : "inline-flex";
+        refine.style.display = "inline-flex";
         refineMethodLabel.style.display = modeIsSam3 ? "none" : "inline-flex";
+        penEraseToggle.style.display = state.mode === "pen" ? "inline-flex" : "none";
+        penEraseToggle.setAttribute("aria-pressed", String(Boolean(state.penErase)));
         directionLabel.style.display = modeIsSam3 ? "inline-flex" : "none";
     }
+    penEraseToggle.addEventListener("click", () => {
+        state.penErase = !state.penErase;
+        updateRefineControls();
+        chooseMode("pen");
+        draw();
+    });
     refine.addEventListener("click", () => {
         state.grabcut = !state.grabcut;
         (node.properties ||= {}).__thsRefineEnabled = state.grabcut;

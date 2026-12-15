@@ -1694,6 +1694,22 @@ def _sam3_prompt(prompt: Any, frame: int, frame_count: int | None, label: str) -
             raise MaskDataError(f"{label} extends outside [0, 1]")
         parsed_prompt: dict[str, Any] = {**box, "frame": prompt_frame}
         total_points = 0
+        if "points" in prompt and prompt.get("points") is not None:
+            raw_pts = prompt.get("points")
+            if not isinstance(raw_pts, (list, tuple)):
+                raise MaskDataError(f"{label}.points must be a list")
+            if raw_pts:
+                points = _points(raw_pts, f"{label}.points")
+                labels = prompt.get("labels", [1] * len(points))
+                if not isinstance(labels, (list, tuple)) or len(labels) != len(points):
+                    raise MaskDataError(f"{label}.labels must match points")
+                if any(isinstance(item, bool) or not isinstance(item, (int, float)) or item not in (0, 1) for item in labels):
+                    raise MaskDataError(f"{label}.labels must be 0 or 1")
+                parsed_prompt["points"] = points
+                parsed_prompt["labels"] = [int(item) for item in labels]
+                total_points = len(points)
+                if total_points > MAX_SAM3_OBJECT_POINTS:
+                    raise MaskDataError(f"SAM3 object exceeds maximum {MAX_SAM3_OBJECT_POINTS} points")
     else:
         points = _points(prompt.get("points"), f"{label}.points")
         labels = prompt.get("labels", [1] * len(points))
@@ -2002,7 +2018,8 @@ def _parse_sam3_config(
             for index, item in enumerate(objects)
         ]
         for item in sam3["objects"]:
-            if ("points" in item and 1 not in item["labels"]) or _total_sam3_points(item) > MAX_SAM3_OBJECT_POINTS:
+            has_box = all(name in item for name in ("x", "y", "w", "h"))
+            if (not has_box and "points" in item and 1 not in item["labels"]) or _total_sam3_points(item) > MAX_SAM3_OBJECT_POINTS:
                 raise MaskDataError(
                     f"SAM3 object requires a positive point and at most {MAX_SAM3_OBJECT_POINTS} points"
                 )
@@ -2507,7 +2524,8 @@ def _propagate_to(images: np.ndarray, source_mask: np.ndarray, source: int, targ
 
 
 def propagate_masks(images: np.ndarray, anchors: Mapping[int, np.ndarray], start_frame: int,
-                    end_frame: int, *, phase: str = "optical_flow") -> np.ndarray:
+                    end_frame: int, *, phase: str = "optical_flow",
+                    flow_cache: dict[tuple[int, int], Any] | None = None) -> np.ndarray:
     """Propagate from nearest explicit anchor while preserving anchors exactly."""
 
     count, height, width = images.shape[:3]
@@ -2516,20 +2534,20 @@ def propagate_masks(images: np.ndarray, anchors: Mapping[int, np.ndarray], start
         return result
     from .mask_progress import frame_progress
 
+    shared_flow_cache = flow_cache if flow_cache is not None else {}
     ordered = sorted(int(frame) for frame in anchors)
     completed = {frame for frame in ordered if start_frame <= frame <= end_frame}
     report = frame_progress(phase, end_frame - start_frame + 1)
     report(len(completed))
     def sweep(source: int, assign_from: int, stop_before: int, step: int) -> None:
         current = np.asarray(anchors[source], dtype=np.float32).copy()
-        flow_cache: dict[tuple[int, int], Any] = {}
         frame = source
         while (step > 0 and frame < stop_before) or (step < 0 and frame > stop_before):
             next_frame = frame + step
             key = (min(frame, next_frame), max(frame, next_frame))
-            if key not in flow_cache:
-                flow_cache[key] = _flow_between(images[key[0]], images[key[1]])
-            current = _warp_mask(current, flow_cache[key], backward=step < 0)
+            if key not in shared_flow_cache:
+                shared_flow_cache[key] = _flow_between(images[key[0]], images[key[1]])
+            current = _warp_mask(current, shared_flow_cache[key], backward=step < 0)
             frame = next_frame
             if (step > 0 and frame >= assign_from) or (step < 0 and frame >= assign_from):
                 result[frame] = current
@@ -2674,15 +2692,15 @@ def _tracking_anchors_and_bases(
     start: int,
     end: int,
     tracking_mode: str = "optical_flow",
+    *,
+    flow_cache: dict[tuple[int, int], Any] | None = None,
 ) -> tuple[dict[int, np.ndarray], np.ndarray, set[int], np.ndarray]:
     """Build final tracking anchors and raw edit baselines.
 
     Non-inherited buckets are the independent anchors and retain the original
-    zero-based rasterization semantics.  Inherited buckets first receive a
-    baseline propagated from only those independent anchors; their ordered
-    events are then applied to that baseline.  Finally every resulting anchor
-    (including inherited corrections) is propagated, so a correction remains
-    stable for neighbouring frames.
+    zero-based rasterization semantics.  Inherited buckets receive a propagated
+    baseline from independent anchors and chronologically earlier inherited
+    corrections so sequential edits accumulate cleanly.
     """
 
     count, height, width = map(int, images.shape[:3])
@@ -2690,6 +2708,7 @@ def _tracking_anchors_and_bases(
     if start > end:
         return {}, zero, set(), zero
 
+    shared_flow_cache = flow_cache if flow_cache is not None else {}
     independent: dict[int, np.ndarray] = {}
     independent_frames: set[int] = set()
     for key, bucket in frame_buckets.items():
@@ -2710,28 +2729,51 @@ def _tracking_anchors_and_bases(
         inherited_baseline = (
             _hold_masks(images, independent, start, end)
             if str(tracking_mode) == "keyframes"
-            else propagate_masks(images, independent, start, end)
+            else propagate_masks(images, independent, start, end, flow_cache=shared_flow_cache)
         )
     else:
         inherited_baseline = zero.copy()
     # ``edit_base`` is what the browser should use before applying local
     # events.  Independent anchors intentionally expose a zero baseline so a
     # user can opt into a genuinely new anchor; every other frame gets the
-    # propagated baseline from the independent anchors.
+    # propagated baseline from the independent and earlier inherited anchors.
     edit_bases = inherited_baseline.copy()
     for frame in independent_frames:
         edit_bases[frame] = 0.0
 
-    final_anchors = dict(independent)
-    for key, bucket in frame_buckets.items():
-        frame = int(key)
-        if not start <= frame <= end or not _frame_inherits(bucket):
-            continue
-        baseline = inherited_baseline[frame] if independent else np.zeros((height, width), dtype=np.float32)
-        final_anchors[frame] = rasterize_events(
-            _event_list(bucket), height, width, images[frame], baseline
+    inherited_frames = sorted(
+        int(key)
+        for key, bucket in frame_buckets.items()
+        if start <= int(key) <= end and _frame_inherits(bucket)
+    )
+    if len(inherited_frames) <= 1:
+        final_anchors = dict(independent)
+        for frame in inherited_frames:
+            baseline = inherited_baseline[frame] if independent else np.zeros((height, width), dtype=np.float32)
+            final_anchors[frame] = rasterize_events(
+                _event_list(frame_buckets[str(frame)]), height, width, images[frame], baseline
+            )
+        return final_anchors, edit_bases, set(final_anchors), inherited_baseline
+
+    current_anchors = dict(independent)
+    current_seq = inherited_baseline
+    for idx, frame in enumerate(inherited_frames):
+        baseline = (
+            current_seq[frame].copy()
+            if current_anchors
+            else np.zeros((height, width), dtype=np.float32)
         )
-    return final_anchors, edit_bases, set(final_anchors), inherited_baseline
+        edit_bases[frame] = baseline
+        current_anchors[frame] = rasterize_events(
+            _event_list(frame_buckets[str(frame)]), height, width, images[frame], baseline
+        )
+        if idx + 1 < len(inherited_frames):
+            current_seq = (
+                _hold_masks(images, current_anchors, start, end)
+                if str(tracking_mode) == "keyframes"
+                else propagate_masks(images, current_anchors, start, end, flow_cache=shared_flow_cache)
+            )
+    return current_anchors, edit_bases, set(current_anchors), inherited_baseline
 
 
 def derive_edit_base_sequence(
@@ -2965,26 +3007,35 @@ def _build_raw_tracking_sequence(
 
     frame_buckets = parsed.get("frames", {})
     if tracking_mode == "static":
-        events: list[Mapping[str, Any]] = []
+        static_mask = np.zeros((height, width), dtype=np.float32)
+        has_any_events = False
         for key in sorted(frame_buckets, key=lambda item: int(item)):
-            events.extend(_event_list(frame_buckets[key]))
-        static_mask = (
-            rasterize_events(events, height, width, images[start])
-            if events else np.zeros((height, width), dtype=np.float32)
-        )
+            bucket_events = _event_list(frame_buckets[key])
+            if not bucket_events:
+                continue
+            has_any_events = True
+            img_idx = min(max(0, int(key)), count - 1)
+            static_mask = rasterize_events(
+                bucket_events, height, width, images[img_idx], initial_mask=static_mask
+            )
         for frame in range(start, end + 1):
             mask[frame] = static_mask
-        return mask, np.zeros_like(mask), ({start} if events else set()), {}
+        return mask, np.zeros_like(mask), ({start} if has_any_events else set()), {}
 
     explicit = set(int(frame) for frame in parsed.get("anchors", []))
+    shared_flow_cache: dict[tuple[int, int], Any] = {}
     anchor_masks, edit_bases, anchors, independent_sequence = _tracking_anchors_and_bases(
-        images, frame_buckets, explicit, start, end, tracking_mode=tracking_mode
+        images, frame_buckets, explicit, start, end, tracking_mode=tracking_mode,
+        flow_cache=shared_flow_cache,
     )
     if anchor_masks:
         mask = (
             _hold_masks(images, anchor_masks, start, end)
             if tracking_mode == "keyframes"
-            else propagate_masks(images, anchor_masks, start, end, phase="optical_flow_corrections")
+            else propagate_masks(
+                images, anchor_masks, start, end, phase="optical_flow_corrections",
+                flow_cache=shared_flow_cache,
+            )
             if any(_frame_inherits(bucket) for bucket in frame_buckets.values())
             else independent_sequence
         )
@@ -3060,12 +3111,8 @@ def _compute_layer_raw(
             if 0 <= int(frame) < count
         }
         for frame in range(start, end + 1):
-            if computed_frames and frame not in computed_frames:
+            if not computed_frames or frame not in computed_frames:
                 raw_mask[frame] = 0.0
-                continue
-            if not computed_frames:
-                raw_mask[frame] = 0.0
-                continue
             events = _overlay_events(doc, frame)
             if events:
                 raw_mask[frame] = rasterize_events(
@@ -3082,7 +3129,8 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
                         return_sam3_meta: bool = False,
                         return_raw_mask: bool = False,
                         return_layers_meta: bool = False,
-                        return_layer_masks: bool = False) -> tuple:
+                        return_layer_masks: bool = False,
+                        return_layer_edit_bases: bool = False) -> tuple:
     """Build a safe ``TxHxW`` mask and return ``(mask, canonical_doc, anchors)``.
 
     Empty or malformed edits never become a full-frame mask: malformed input
@@ -3100,6 +3148,7 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
     parsed = parse_mask_data(mask_data, count, width=width, height=height, fingerprint=fingerprint)
     layers_meta: list[dict[str, Any]] = []
     layer_masks: dict[str, np.ndarray] = {}
+    layer_edit_bases: dict[str, np.ndarray] = {}
 
     if "layers" in parsed:
         active_id = str(parsed.get("active_layer_id") or parsed["layers"][0]["id"])
@@ -3108,6 +3157,7 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
         anchors: set[int] = set()
         sam3_meta: dict[str, Any] = {}
         emit_layer_masks = bool(return_layer_masks and len(parsed["layers"]) > 1)
+        emit_layer_edit_bases = bool(return_layer_edit_bases and len(parsed["layers"]) > 1)
 
         for layer in parsed["layers"]:
             if not layer.get("enabled", True):
@@ -3152,6 +3202,8 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
             _apply_layer_blend(edit_bases, base_contrib, blend)
             if emit_layer_masks:
                 layer_masks[str(layer["id"])] = l_raw
+            if emit_layer_edit_bases:
+                layer_edit_bases[str(layer["id"])] = l_edit_bases
             anchors |= l_anchors
             if layer["id"] == active_id and l_sam3:
                 sam3_meta = dict(l_sam3)
@@ -3192,6 +3244,8 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
         outputs.append(layers_meta)
     if return_layer_masks:
         outputs.append(layer_masks)
+    if return_layer_edit_bases:
+        outputs.append(layer_edit_bases)
     return tuple(outputs)
 
 
@@ -3333,6 +3387,7 @@ def cache_preview_assets(
     edit_bases: np.ndarray | None = None,
     raw_masks: np.ndarray | None = None,
     layer_masks: Mapping[str, np.ndarray] | None = None,
+    layer_edit_bases: Mapping[str, np.ndarray] | None = None,
     max_size: int = MAX_PREVIEW_SIZE,
     source_session: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -3363,6 +3418,13 @@ def cache_preview_assets(
             if arr.shape != masks.shape:
                 raise MaskDataError("preview layer masks must match mask dimensions")
             validated_layer_masks[str(layer_id)] = arr
+    validated_layer_edit_bases: dict[str, np.ndarray] = {}
+    if layer_edit_bases:
+        for layer_id, layer_arr in layer_edit_bases.items():
+            arr = np.asarray(layer_arr)
+            if arr.shape != masks.shape:
+                raise MaskDataError("preview layer edit bases must match mask dimensions")
+            validated_layer_edit_bases[str(layer_id)] = arr
     try:
         from PIL import Image  # noqa: F401  # imported for an actionable fallback below
         import folder_paths  # type: ignore
@@ -3465,6 +3527,30 @@ def cache_preview_assets(
                     descriptor["has_layer_masks"] = True
                     if layer_desc:
                         descriptor["layer_masks"] = layer_desc
+                if validated_layer_edit_bases:
+                    layer_eb_desc: dict[str, Any] = {}
+                    for layer_idx, (layer_id, eb_arr) in enumerate(validated_layer_edit_bases.items()):
+                        layer_mask_arr = validated_layer_masks.get(layer_id)
+                        if layer_mask_arr is not None and np.array_equal(eb_arr[frame], layer_mask_arr[frame]):
+                            continue
+                        if np.any(eb_arr[frame] > 1e-5):
+                            eb_bytes = _mask_png_payload(eb_arr[frame], size)
+                            written += len(eb_bytes)
+                            if written > MAX_TEMP_CACHE_SESSION_BYTES:
+                                raise RuntimeError(
+                                    f"all-frame preview cache exceeds {MAX_TEMP_CACHE_SESSION_BYTES} bytes"
+                                )
+                            eb_name = f"layer_eb_{layer_idx}_{frame:06d}.png"
+                            (cache_dir / eb_name).write_bytes(eb_bytes)
+                            layer_eb_desc[layer_id] = {
+                                "filename": eb_name,
+                                "subfolder": subfolder,
+                                "type": "temp",
+                            }
+                        else:
+                            layer_eb_desc[layer_id] = "zero"
+                    if layer_eb_desc:
+                        descriptor["layer_edit_bases"] = layer_eb_desc
                 descriptors.append(descriptor)
         except Exception:
             shutil.rmtree(cache_dir, ignore_errors=True)
@@ -3578,7 +3664,8 @@ def encode_preview_assets(images: np.ndarray, masks: np.ndarray, *, max_frames: 
                           max_size: int = MAX_PREVIEW_SIZE,
                           edit_bases: np.ndarray | None = None,
                           raw_masks: np.ndarray | None = None,
-                          layer_masks: Mapping[str, np.ndarray] | None = None) -> list[dict[str, Any]]:
+                          layer_masks: Mapping[str, np.ndarray] | None = None,
+                          layer_edit_bases: Mapping[str, np.ndarray] | None = None) -> list[dict[str, Any]]:
     """Encode bounded source/mask previews for the Comfy ``ui`` channel."""
 
     if images.ndim != 4 or masks.ndim != 3 or images.shape[0] != masks.shape[0]:
@@ -3598,6 +3685,13 @@ def encode_preview_assets(images: np.ndarray, masks: np.ndarray, *, max_frames: 
             if arr.shape != masks.shape:
                 raise MaskDataError("preview layer masks must match mask dimensions")
             validated_layer_masks[str(layer_id)] = arr
+    validated_layer_edit_bases: dict[str, np.ndarray] = {}
+    if layer_edit_bases:
+        for layer_id, layer_arr in layer_edit_bases.items():
+            arr = np.asarray(layer_arr)
+            if arr.shape != masks.shape:
+                raise MaskDataError("preview layer edit bases must match mask dimensions")
+            validated_layer_edit_bases[str(layer_id)] = arr
     try:
         from PIL import Image  # noqa: F401
     except Exception:
@@ -3633,6 +3727,18 @@ def encode_preview_assets(images: np.ndarray, masks: np.ndarray, *, max_frames: 
             entry["has_layer_masks"] = True
             if layer_urls:
                 entry["layer_masks"] = layer_urls
+        if validated_layer_edit_bases:
+            layer_eb_urls: dict[str, Any] = {}
+            for layer_id, eb_arr in validated_layer_edit_bases.items():
+                layer_mask_arr = validated_layer_masks.get(layer_id)
+                if layer_mask_arr is not None and np.array_equal(eb_arr[frame], layer_mask_arr[frame]):
+                    continue
+                if np.any(eb_arr[frame] > 1e-5):
+                    layer_eb_urls[layer_id] = _data_url(_mask_png_payload(eb_arr[frame], size), "image/png")
+                else:
+                    layer_eb_urls[layer_id] = "zero"
+            if layer_eb_urls:
+                entry["layer_edit_bases"] = layer_eb_urls
         result.append(entry)
     return result
 

@@ -789,3 +789,233 @@ def test_sam3_track_propagates_seed_and_non_seed_brush_edits_via_add_new_mask(mo
     assert bool(eb3[2, 5, 18]) and not bool(eb3[2, 15, 23])
 
 
+def test_sam3_box_with_same_frame_points_and_manual_overlays_outside_computed_frames(monkeypatch):
+    import types
+    _install_fake_torch(monkeypatch)
+    import ths_universal_inpaint.mask_sam3 as sam3_mod
+
+    images = _clip(frames=4, height=20, width=30)
+    calls = []
+
+    class FakePredictor:
+        def predict_inst(self, state, *, point_coords=None, point_labels=None, box=None, mask_input=None, multimask_output=True, normalize_coords=True):
+            calls.append((None if box is None else tuple(box.tolist()), None if point_coords is None else point_coords.tolist(), None if point_labels is None else point_labels.tolist()))
+            m = np.zeros((1, 20, 30), dtype=np.float32)
+            # Include both box region and an extended area covered by a positive point outside the box.
+            m[0, 2:10, 4:24] = 1.0
+            return m, np.array([0.9], dtype=np.float32), None
+
+    fake_model = types.SimpleNamespace(
+        processor=types.SimpleNamespace(
+            set_image=lambda pil: {"img": pil},
+            model=FakePredictor(),
+        )
+    )
+    monkeypatch.setattr(sam3_mod, "_native_config", lambda: {})
+    monkeypatch.setattr(sam3_mod, "_native_model_cache_module", lambda: types.SimpleNamespace(get_or_build_model=lambda cfg: fake_model))
+    monkeypatch.setattr(sam3_mod, "_offload_model", lambda m: None)
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(model_management=types.SimpleNamespace(load_models_gpu=lambda models: None)))
+    monkeypatch.setitem(sys.modules, "comfy.model_management", sys.modules["comfy"].model_management)
+    video.clear_sam3_video_cache()
+
+    doc = {
+        "tracking_mode": "sam3",
+        "sam3": {
+            "action": "frame",
+            "frame": 2,
+            "direction": "both",
+            "prompt": {
+                "frame": 2,
+                "x": 0.1,
+                "y": 0.1,
+                "w": 0.4,
+                "h": 0.4,
+                "points": [[0.75, 0.25]],
+                "labels": [1],
+            },
+        },
+        "frames": {
+            "0": {"events": [{"type": "rect", "mode": "add", "x": 0.05, "y": 0.05, "w": 0.2, "h": 0.2}]},
+        },
+    }
+    mask, parsed, _anchors = core.build_mask_sequence(images, doc, tracking_mode="sam3", grow=0, feather=0)
+    assert calls and calls[0][0] is not None and calls[0][1] is not None and calls[0][2] == [1]
+    assert parsed["sam3"]["prompt"]["points"] == [[0.75, 0.25]]
+    # Pixel inside positive point at (x~22, y~5) is OUTSIDE the initial box (0.1..0.5 -> x=3..15) and must NOT be clipped!
+    assert float(mask[2, 5, 22]) == 1.0
+    # Manual rect on frame 0 (outside computed_frames=[2]) must NOT be wiped to zero!
+    assert float(mask[0, 2, 3]) == 1.0
+
+
+def test_sam3_retrack_after_undoing_brush_does_not_leave_ghost_strokes(monkeypatch):
+    import types
+    _install_fake_torch(monkeypatch)
+
+    images = _clip(frames=4, height=20, width=30)
+    face = np.zeros((20, 30), dtype=bool)
+    face[2:10, 12:24] = True
+    video.clear_sam3_video_cache()
+    monkeypatch.setattr(video, "_predict_native", lambda img, ev, **kw: face.copy())
+
+    latest_masks = {}
+
+    class FakeTracker:
+        def add_new_mask(self, *, inference_state, frame_idx, obj_id, mask):
+            m = np.asarray(mask.detach().cpu().numpy() if hasattr(mask, "detach") else mask) > 0.5
+            latest_masks[(int(obj_id), int(frame_idx))] = m.copy()
+
+        def propagate_in_video_preflight(self, state, run_mem_encoder=True):
+            pass
+
+    class FakeModel:
+        def __init__(self):
+            self.model = types.SimpleNamespace(
+                tracker=FakeTracker(),
+                _get_tracker_inference_states_by_obj_ids=lambda st, ids: [{"obj_id": ids[0]}],
+                _prepare_backbone_feats=lambda st, f, rev: None,
+            )
+
+        def handle_stream_request(self, request):
+            propagated = np.zeros((20, 30), dtype=bool)
+            for (_oid, _f), m in latest_masks.items():
+                propagated |= m
+            for idx in range(4):
+                yield {"frame_index": idx, "outputs": {"obj_ids": np.array([1]), "out_binary_masks": propagated[None, ...]}}
+
+    fake_video_state = types.SimpleNamespace(num_frames=4, prompts=[1], session_uuid="sess-ghost", temp_dir=None, with_prompt=lambda p: fake_video_state)
+    fake_vmod = types.SimpleNamespace(create_video_state=lambda video_frames, config: fake_video_state, cleanup_temp_dir=lambda d: None)
+    fake_reconstructor = types.SimpleNamespace(get_inference_state=lambda m, vs: {"tracker_inference_states": [{}]})
+    fake_prompt_cls = types.SimpleNamespace(create_point=lambda f, oid, pts, lbls: (f, oid), create_box=lambda f, oid, box, is_positive=True: (f, oid))
+    fake_cache = types.SimpleNamespace(get_or_build_model=lambda cfg: FakeModel())
+    monkeypatch.setattr(video, "_native_video_modules", lambda: (fake_vmod, fake_reconstructor, fake_prompt_cls, lambda: {}))
+    monkeypatch.setattr(video, "_native_model_cache_module", lambda: fake_cache)
+    monkeypatch.setattr(video, "_native_config", lambda: {})
+    monkeypatch.setattr(video, "_offload_model", lambda m: None)
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(model_management=types.SimpleNamespace(load_models_gpu=lambda models: None)))
+    monkeypatch.setitem(sys.modules, "comfy.model_management", sys.modules["comfy"].model_management)
+
+    base_sam3 = {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.6, 0.3]], "labels": [1]}}
+    _m0, _p0, _a0, meta0 = core.build_mask_sequence(images, {"tracking_mode": "sam3", "sam3": base_sam3, "frames": {}}, tracking_mode="sam3", grow=0, feather=0, return_sam3_meta=True)
+    token = meta0["seed_token"]
+
+    # 1. Clean track -> populates clean _OBJECT_TRACK_CACHE
+    clean_doc = {"tracking_mode": "sam3", "sam3": {**base_sam3, "action": "track", "seed_token": token}, "frames": {}}
+    core.build_mask_sequence(images, clean_doc, tracking_mode="sam3", grow=0, feather=0)
+
+    # 2. Track with brush A on frame 2 ([12..18, 2..8])
+    latest_masks.clear()
+    doc_a = {
+        "tracking_mode": "sam3",
+        "sam3": {**base_sam3, "action": "track", "seed_token": token},
+        "frames": {"2": {"inherit": True, "events": [{"type": "rect", "mode": "add", "x": 2 / 29.0, "y": 12 / 19.0, "w": 6 / 29.0, "h": 6 / 19.0}]}},
+    }
+    res_a, _, _ = core.build_mask_sequence(images, doc_a, tracking_mode="sam3", grow=0, feather=0)
+    assert float(res_a[2, 15, 5]) == 1.0
+
+    # 3. Replace brush A with brush B elsewhere on frame 2 -> brush A must NOT haunt as a ghost!
+    latest_masks.clear()
+    doc_b = {
+        "tracking_mode": "sam3",
+        "sam3": {**base_sam3, "action": "track", "seed_token": token},
+        "frames": {"2": {"inherit": True, "events": [{"type": "rect", "mode": "add", "x": 20 / 29.0, "y": 14 / 19.0, "w": 6 / 29.0, "h": 4 / 19.0}]}},
+    }
+    res_b, _p, _a, eb_b = core.build_mask_sequence(images, doc_b, tracking_mode="sam3", grow=0, feather=0, return_edit_bases=True)
+    assert float(res_b[2, 15, 5]) == 0.0, "deleted brush A must not reappear as a ghost on re-track"
+    assert float(eb_b[2, 15, 5]) == 0.0, "edit_bases[2] must stay clean"
+    assert float(res_b[2, 16, 23]) == 1.0
+
+
+def test_sam3_object_track_cache_isolated_across_distinct_prompts_and_cached_frame_lookup(monkeypatch):
+    import types
+    _install_fake_torch(monkeypatch)
+
+    images = _clip(frames=3, height=20, width=30)
+    mask_a = np.zeros((20, 30), dtype=bool)
+    mask_a[2:8, 2:10] = True
+    mask_b = np.zeros((20, 30), dtype=bool)
+    mask_b[10:18, 18:28] = True
+    video.clear_sam3_video_cache()
+
+    predict_calls = []
+
+    def fake_predict(image, event, **kw):
+        predict_calls.append(event)
+        pts = list(event.get("points") or [])
+        if pts and float(pts[0][0]) > 0.5:
+            return mask_b.copy()
+        return mask_a.copy()
+
+    monkeypatch.setattr(video, "_predict_native", fake_predict)
+
+    latest_masks = {}
+
+    class FakeTracker:
+        def add_new_mask(self, *, inference_state, frame_idx, obj_id, mask):
+            m = np.asarray(mask.detach().cpu().numpy() if hasattr(mask, "detach") else mask) > 0.5
+            latest_masks[(int(obj_id), int(frame_idx))] = m.copy()
+
+        def propagate_in_video_preflight(self, state, run_mem_encoder=True):
+            pass
+
+    class FakeModel:
+        def __init__(self):
+            self.model = types.SimpleNamespace(
+                tracker=FakeTracker(),
+                _get_tracker_inference_states_by_obj_ids=lambda st, ids: [{"obj_id": ids[0]}],
+                _prepare_backbone_feats=lambda st, f, rev: None,
+            )
+
+        def handle_stream_request(self, request):
+            propagated = np.zeros((20, 30), dtype=bool)
+            for (_oid, _f), m in latest_masks.items():
+                propagated |= m
+            for idx in range(3):
+                yield {"frame_index": idx, "outputs": {"obj_ids": np.array([1]), "out_binary_masks": propagated[None, ...]}}
+
+    fake_video_state = types.SimpleNamespace(num_frames=3, prompts=[1], session_uuid="sess-iso", temp_dir=None, with_prompt=lambda p: fake_video_state)
+    fake_vmod = types.SimpleNamespace(create_video_state=lambda video_frames, config: fake_video_state, cleanup_temp_dir=lambda d: None)
+    fake_reconstructor = types.SimpleNamespace(get_inference_state=lambda m, vs: {"tracker_inference_states": [{}]})
+    fake_prompt_cls = types.SimpleNamespace(create_point=lambda f, oid, pts, lbls: (f, oid), create_box=lambda f, oid, box, is_positive=True: (f, oid))
+    fake_cache = types.SimpleNamespace(get_or_build_model=lambda cfg: FakeModel())
+    monkeypatch.setattr(video, "_native_video_modules", lambda: (fake_vmod, fake_reconstructor, fake_prompt_cls, lambda: {}))
+    monkeypatch.setattr(video, "_native_model_cache_module", lambda: fake_cache)
+    monkeypatch.setattr(video, "_native_config", lambda: {})
+    monkeypatch.setattr(video, "_offload_model", lambda m: None)
+    monkeypatch.setitem(sys.modules, "comfy", types.SimpleNamespace(model_management=types.SimpleNamespace(load_models_gpu=lambda models: None)))
+    monkeypatch.setitem(sys.modules, "comfy.model_management", sys.modules["comfy"].model_management)
+
+    sam3_a = {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.2, 0.2]], "labels": [1]}}
+    _ma, parsed_a, _aa, meta_a = core.build_mask_sequence(images, {"tracking_mode": "sam3", "sam3": sam3_a, "frames": {}}, tracking_mode="sam3", grow=0, feather=0, return_sam3_meta=True)
+    tok_a = meta_a["seed_token"]
+
+    # Cache hit via cached_frame_mask must NOT call _predict_native again.
+    calls_before = len(predict_calls)
+    monkeypatch.setattr(video, "_predict_native", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not infer on cached lookup")))
+    cached = video.cached_frame_mask(images, parsed_a, frame=0)
+    assert cached is not None
+    cached_mask, cached_meta = cached
+    assert bool(cached_mask[4, 5]) is True and bool(cached_mask[14, 22]) is False
+    assert cached_meta["frame_ready"] is True
+    assert len(predict_calls) == calls_before
+
+    # Restore fake_predict for Layer A clean track -> populates _RAW_CACHE & _OBJECT_TRACK_CACHE
+    monkeypatch.setattr(video, "_predict_native", fake_predict)
+    core.build_mask_sequence(images, {"tracking_mode": "sam3", "sam3": {**sam3_a, "action": "track", "seed_token": tok_a}, "frames": {}}, tracking_mode="sam3", grow=0, feather=0)
+
+    # Layer B (different prompt [0.8, 0.7] with non-seed brush overlay) must NOT inherit Layer A's cached track!
+    latest_masks.clear()
+    sam3_b = {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.8, 0.7]], "labels": [1]}}
+    _mb, _pb, _ab, meta_b = core.build_mask_sequence(images, {"tracking_mode": "sam3", "sam3": sam3_b, "frames": {}}, tracking_mode="sam3", grow=0, feather=0, return_sam3_meta=True)
+    tok_b = meta_b["seed_token"]
+    latest_masks.clear()
+    doc_b = {
+        "tracking_mode": "sam3",
+        "sam3": {**sam3_b, "action": "track", "seed_token": tok_b},
+        "frames": {"2": {"inherit": True, "events": [{"type": "rect", "mode": "add", "x": 0.0, "y": 0.6, "w": 0.15, "h": 0.25}]}},
+    }
+    res_b, _, _ = core.build_mask_sequence(images, doc_b, tracking_mode="sam3", grow=0, feather=0)
+    assert float(res_b[1, 14, 22]) == 1.0, "Layer B tracked its own object mask"
+    assert float(res_b[1, 4, 5]) == 0.0, "Layer A object mask must not leak into Layer B via track caches"
+
+
+
