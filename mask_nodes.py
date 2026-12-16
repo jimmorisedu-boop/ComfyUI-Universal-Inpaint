@@ -42,7 +42,15 @@ from .mask_core import (
     raw_tracking_cache_info,
     restore_crop_window,
 )
-from .mask_sam3_video import SAM3VideoError, _overlay_events, _prompt_events, cached_frame_mask, calculate_frame
+from .mask_sam3_video import (
+    SAM3VideoError,
+    _has_prompt_on_frame,
+    _lookup_seed,
+    _overlay_events,
+    _prompt_events,
+    cached_frame_mask,
+    calculate_frame,
+)
 from .inpaint_padding import (
     THSFrameExactTrim,
     THSFramePadToMultiple,
@@ -52,6 +60,7 @@ from .inpaint_padding import (
 
 
 SAM3_FRAME_PREVIEW = "sam3_frame_v1"
+SAM3_FRAME_FULL_PREVIEW = "sam3_frame_full_v1"
 
 
 def _image_array(images: Any) -> np.ndarray:
@@ -577,6 +586,100 @@ def _refinement_capabilities() -> dict[str, Any]:
     }
 
 
+def _ensure_sam3_layer_tracked(
+    source: np.ndarray,
+    layer_doc: dict[str, Any],
+    *,
+    start_frame: int,
+    end_frame: int,
+) -> None:
+    """Ensure a prompted SAM3 layer carries a valid seed token and action='track'."""
+    count = int(source.shape[0])
+    start = max(0, int(start_frame))
+    end = count - 1 if int(end_frame) < 0 else min(count - 1, int(end_frame))
+    if start > end:
+        return
+    sam3_raw = layer_doc.get("sam3")
+    sam3 = dict(sam3_raw) if isinstance(sam3_raw, dict) else {}
+    seed_frame = int(sam3.get("frame", start))
+    prompts = _prompt_events(layer_doc, seed_frame)
+    if not prompts:
+        return
+    if not any(_has_prompt_on_frame(item, seed_frame) for item in prompts):
+        seed_frame = int(prompts[0].get("frame", seed_frame))
+    if not (start <= seed_frame <= end):
+        raise SAM3VideoError(
+            f"SAM3 tracking range {start}..{end} does not include seed frame {seed_frame}",
+            meta={
+                "frame_ready": False,
+                "track_ready": False,
+                "frame": seed_frame,
+                "seed_token": "",
+                "direction": str(sam3.get("direction", "forward")),
+                "computed_frames": [],
+            },
+        )
+    sam3.setdefault("direction", "forward")
+    sam3["frame"] = seed_frame
+    layer_doc["sam3"] = sam3
+    token = str(sam3.get("seed_token", "") or "")
+    try:
+        _lookup_seed(source, layer_doc, seed_frame, token)
+    except SAM3VideoError:
+        _mask, seed, _meta = calculate_frame(source, layer_doc, frame=seed_frame)
+        sam3["seed_token"] = seed.token
+        sam3["frame"] = seed.frame
+    sam3["action"] = "track"
+
+
+def _prepare_sam3_execution_document(
+    source: np.ndarray,
+    mask_data: Any,
+    *,
+    tracking_mode: str,
+    start_frame: int,
+    end_frame: int,
+    fingerprint: str,
+) -> dict[str, Any]:
+    """Promote enabled prompted SAM3 layers to auto-track on full graph execution."""
+    count, height, width = map(int, source.shape[:3])
+    parsed = parse_mask_data(mask_data, count, width=width, height=height, fingerprint=fingerprint)
+    if "layers" in parsed:
+        active_id = str(parsed.get("active_layer_id") or parsed["layers"][0]["id"])
+        for layer in parsed["layers"]:
+            if not layer.get("enabled", True) or layer.get("type") != "sam3":
+                continue
+            layer_doc: dict[str, Any] = {
+                "version": 1,
+                "frames": layer.get("frames", {}),
+                "tracking_mode": "sam3",
+            }
+            if layer.get("anchors"):
+                layer_doc["anchors"] = layer["anchors"]
+            if isinstance(layer.get("sam3"), dict):
+                layer_doc["sam3"] = dict(layer["sam3"])
+            _ensure_sam3_layer_tracked(
+                source,
+                layer_doc,
+                start_frame=int(layer.get("start_frame", 0)),
+                end_frame=int(layer.get("end_frame", -1)),
+            )
+            if isinstance(layer_doc.get("sam3"), dict):
+                layer["sam3"] = layer_doc["sam3"]
+                if str(layer["id"]) == active_id:
+                    parsed["sam3"] = dict(layer_doc["sam3"])
+    else:
+        resolved_mode = str(tracking_mode or parsed.get("tracking_mode", "optical_flow"))
+        if resolved_mode == "sam3":
+            _ensure_sam3_layer_tracked(
+                source,
+                parsed,
+                start_frame=int(start_frame),
+                end_frame=int(end_frame),
+            )
+    return parsed
+
+
 class THSUniversalMaskEditor:
     """Paint or select any object/region and track its mask through a video clip.
 
@@ -635,15 +738,17 @@ class THSUniversalMaskEditor:
         fingerprint = frame_fingerprint(source)
         session = _source_signature(source, fingerprint)
         editor_frame_preview = False
+        editor_frame_full_preview = False
         try:
-            wants_sam3_preview = (
-                str(tracking_mode) == "sam3"
-                or (isinstance(mask_data, str) and SAM3_FRAME_PREVIEW in mask_data)
-                or (isinstance(mask_data, dict) and mask_data.get("editor_request") == SAM3_FRAME_PREVIEW)
+            has_editor_request = (
+                isinstance(mask_data, dict)
+                or (isinstance(mask_data, str) and "editor_request" in mask_data)
             )
-            if wants_sam3_preview:
+            if str(tracking_mode) == "sam3" or has_editor_request:
                 mask_data = _json_value(mask_data)
-                editor_frame_preview = mask_data.get("editor_request") == SAM3_FRAME_PREVIEW
+                editor_request = str(mask_data.get("editor_request") or "") if isinstance(mask_data, dict) else ""
+                editor_frame_preview = editor_request == SAM3_FRAME_PREVIEW
+                editor_frame_full_preview = editor_request == SAM3_FRAME_FULL_PREVIEW
                 if editor_frame_preview:
                     response = _sam3_frame_preview(
                         source, mask_data, fingerprint=fingerprint, fps=fps, grow=grow, feather=feather,
@@ -652,9 +757,21 @@ class THSUniversalMaskEditor:
                     if response is not None:
                         return response
             source = _normalize_images(source)
+            effective_mask_data = (
+                mask_data
+                if (editor_frame_preview or editor_frame_full_preview)
+                else _prepare_sam3_execution_document(
+                    source,
+                    mask_data,
+                    tracking_mode=str(tracking_mode),
+                    start_frame=int(start_frame),
+                    end_frame=int(end_frame),
+                    fingerprint=fingerprint,
+                )
+            )
             mask, parsed, anchors, edit_bases, sam3_meta, raw_mask, layers_meta, layer_masks, layer_edit_bases = build_mask_sequence(
                 source,
-                mask_data,
+                effective_mask_data,
                 tracking_mode=tracking_mode,
                 grow=int(grow),
                 feather=int(feather),
@@ -764,13 +881,18 @@ class THSUniversalMaskEditor:
             for layer in parsed["layers"]:
                 if not layer.get("enabled", True) or layer.get("type") != "sam3":
                     continue
+                l_start = max(0, int(layer.get("start_frame", 0)))
+                l_end_raw = int(layer.get("end_frame", -1))
+                l_end = count - 1 if l_end_raw < 0 else min(count - 1, l_end_raw)
+                if l_start > l_end:
+                    continue
                 l_sam3_cfg = layer.get("sam3") if isinstance(layer.get("sam3"), dict) else {}
                 l_doc = {
                     "version": 1,
                     "frames": layer.get("frames", {}),
                     **({"sam3": l_sam3_cfg} if l_sam3_cfg else {}),
                 }
-                l_frame = int(l_sam3_cfg.get("frame", max(0, int(layer.get("start_frame", 0)))))
+                l_frame = int(l_sam3_cfg.get("frame", l_start))
                 has_prompt = bool(_prompt_events(l_doc, l_frame))
                 l_track_ready = bool(
                     layer_meta_map.get(str(layer.get("id")), {}).get("sam3", {}).get("track_ready")

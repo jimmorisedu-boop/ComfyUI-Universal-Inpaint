@@ -96,7 +96,7 @@ assert.equal(editor.state.sam3.frameReady, true);
 assert.equal(editor.state.sam3.trackReady, false);
 assert.equal(editor.state.sam3.seedToken, backendToken, "backend token replaces the client placeholder");
 assert.equal(button(editor.root, "Отследить видео").disabled, false);
-assert.equal(button(editor.root, "Запустить граф").disabled, true);
+assert.equal(button(editor.root, "Запустить граф").disabled, false, "graph queue is available once a SAM3 seed frame is ready");
 
 // A targeted cancellation or unrelated track error keeps the approved frame
 // proof/token usable for a retry. It must not queue another request or invoke a
@@ -146,7 +146,7 @@ assert.equal(editor.state.sam3.frameSignature, approvedFrameSignature);
 assert.equal(editor.state.sam3.trackReady, false);
 assert.equal(overlay.style.display, "none", "interruption clears the overlay");
 assert.equal(button(editor.root, "Отследить видео").disabled, false, "track stays enabled after targeted cancellation");
-assert.equal(button(editor.root, "Запустить граф").disabled, true, "queue stays disabled until a full track succeeds");
+assert.equal(button(editor.root, "Запустить граф").disabled, false, "queue stays available to auto-track after targeted cancellation");
 
 button(editor.root, "Отследить видео").click();
 await new Promise((resolve) => setImmediate(resolve));
@@ -159,7 +159,7 @@ assert.equal(editor.state.sam3.frameReady, true);
 assert.equal(editor.state.sam3.frameSignature, approvedFrameSignature);
 assert.equal(editor.state.sam3.trackReady, false);
 assert.equal(button(editor.root, "Отследить видео").disabled, false, "track stays enabled after targeted error");
-assert.equal(button(editor.root, "Запустить граф").disabled, true);
+assert.equal(button(editor.root, "Запустить граф").disabled, false, "queue stays available after targeted track error");
 
 const direction = control(editor.root, "Направление"); direction.value = "forward"; direction.dispatchEvent({ type: "change" });
 assert.equal(editor.state.sam3.frameReady, true, "direction does not invalidate the seed frame");
@@ -185,14 +185,15 @@ editor.canvas.dispatchEvent({ type: "pointerup", button: 0, pointerId: 2, client
 assert.ok(editor.document.frames["1"].events.some((event) => event.type === "stroke"));
 assert.equal(editor.state.sam3.frameReady, true);
 assert.equal(editor.state.sam3.trackReady, false);
-assert.equal(button(editor.root, "Запустить граф").disabled, true);
-// Undo/redo of a correction must keep the approved object seed usable.
-// The full track still needs recalculation before the downstream graph can run.
+assert.equal(button(editor.root, "Запустить граф").disabled, false, "manual edits over SAM3 do not block 1-click graph queue");
+assert.match(editor.status.textContent, /учтутся и перетрекнутся/);
+// Undo/redo of a correction must keep the approved object seed usable
+// while allowing 1-click graph queue or manual preview track.
 const correctedFrames = JSON.stringify(editor.document.frames);
 button(editor.root, "Отменить").click();
 assert.equal(editor.state.sam3.frameReady, true, "undoing a stroke keeps the approved SAM3 seed");
 assert.equal(button(editor.root, "Отследить видео").disabled, false);
-assert.equal(button(editor.root, "Запустить граф").disabled, true);
+assert.equal(button(editor.root, "Запустить граф").disabled, false);
 button(editor.root, "Повторить").click();
 assert.equal(JSON.stringify(editor.document.frames), correctedFrames);
 assert.equal(editor.state.sam3.frameReady, true, "redoing a stroke keeps the approved SAM3 seed");
@@ -209,6 +210,7 @@ assert.equal(JSON.stringify(editor.document.frames), correctedFrames);
 editor.setFrame(0, { load: false });
 button(editor.root, "Очистить кадр").click();
 assert.equal(editor.state.sam3.frameReady, false);
+assert.equal(button(editor.root, "Запустить граф").disabled, true, "clearing the only SAM3 prompt disables graph queue");
 button(editor.root, "Отменить").click();
 assert.equal(editor.state.sam3.frameReady, false, "undo cannot resurrect a revoked seed proof");
 assert.equal(button(editor.root, "Отследить видео").disabled, true);
@@ -221,7 +223,7 @@ await new Promise((resolve) => setImmediate(resolve));
 const staleTrackPromptId = editor.state.pendingPreview.promptId;
 await editor.applyExecuted({ prompt_id: staleTrackPromptId, universal_mask_meta: [{ source, has_mask: true, sam3: { frame_ready: true, track_ready: true, frame: 0, seed_token: "stale-token", direction: "both", computed_frames: [0, 1, 2] } }] });
 assert.equal(editor.state.sam3.trackReady, false, "track output with the wrong token is rejected");
-assert.equal(button(editor.root, "Запустить граф").disabled, true);
+assert.equal(button(editor.root, "Запустить граф").disabled, false, "graph queue remains available to re-seed and track when prompt exists");
 
 // Source mismatch clears stale readiness and blocks downstream work.
 await editor.applyExecuted({ universal_mask_meta: [{ source_mismatch: true, source_mismatch_reason: "fingerprint", previous_source: source, source: { ...source, fingerprint: "other" }, has_mask: false }] });

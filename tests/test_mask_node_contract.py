@@ -941,3 +941,216 @@ def test_contour_node_execution_meta_crop_extent_and_sam3_frame_preview(monkeypa
         "width": 5,
         "side": "both",
     }
+
+
+def test_node_sam3_one_click_execution_with_manual_edits_stale_seed_and_multilayer(monkeypatch):
+    import ths_universal_inpaint.mask_sam3_video as sam3_video
+
+    _install_execution_blocker(monkeypatch)
+    monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))
+    monkeypatch.setattr(mask_nodes, "_preview_tensor", lambda x, m: np.asarray(x, dtype=np.float32))
+    sam3_video.clear_sam3_video_cache()
+
+    source = np.zeros((3, 24, 64, 3), dtype=np.float16)[:, :, ::2, :]
+    source[2, 0, 0] = [np.nan, np.inf, -np.inf]
+
+    predict_calls = []
+    track_calls = []
+
+    def fake_predict(_image, event, **_kwargs):
+        predict_calls.append(dict(event))
+        mask = np.zeros((24, 32), dtype=bool)
+        if event.get("points") and float(event["points"][0][0]) > 0.6:
+            mask[12:20, 20:28] = True
+        else:
+            mask[4:12, 4:14] = True
+        return mask
+
+    def fake_track(imgs, prompts, *, seed, start, end, direction, **_kwargs):
+        track_calls.append((start, end, direction, seed.token, len(prompts)))
+        out = {}
+        for idx in range(start, end + 1):
+            if idx == seed.frame:
+                out[idx] = np.asarray(seed.mask, dtype=bool).copy()
+            else:
+                m = np.zeros(imgs.shape[1:3], dtype=bool)
+                for p in prompts:
+                    if p.get("points") and float(p["points"][0][0]) > 0.6:
+                        m[12:20, 20:28] = True
+                    else:
+                        m[4:12, 4:14] = True
+                out[idx] = m
+        return out
+
+    monkeypatch.setattr(sam3_video, "_predict_native", fake_predict)
+    monkeypatch.setattr(sam3_video, "_native_track", fake_track)
+
+    # 1) Frame preview first, then manual brush/eraser/pen/plain-rect edits with action='frame' still stored.
+    # Direct THSUniversalMaskEditor.run() (without editor_request) must reuse the cached seed (no 2nd _predict_native)
+    # and auto-promote to action='track' without ExecutionBlocker.
+    frame_preview_doc = {
+        "editor_request": mask_nodes.SAM3_FRAME_PREVIEW,
+        "tracking_mode": "sam3",
+        "source": {"frames": 3, "width": 32, "height": 24, "fingerprint": frame_fingerprint(source)},
+        "sam3": {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.25, 0.25]], "labels": [1]}},
+        "frames": {},
+    }
+    preview_res = THSUniversalMaskEditor().run(source, json.dumps(frame_preview_doc), tracking_mode="sam3", grow=0, feather=0)
+    assert len(predict_calls) == 1
+    assert all(isinstance(item, _ExecutionBlocker) for item in preview_res["result"])
+    cached_token = json.loads(preview_res["ui"]["universal_mask_data"][0])["sam3"]["seed_token"]
+
+    edited_frame_doc = {
+        "tracking_mode": "sam3",
+        "source": {"frames": 3, "width": 32, "height": 24, "fingerprint": frame_fingerprint(source)},
+        "sam3": {
+            "action": "frame",
+            "frame": 0,
+            "direction": "both",
+            "seed_token": cached_token,
+            "prompt": {"frame": 0, "points": [[0.25, 0.25]], "labels": [1]},
+        },
+        "frames": {
+            "0": {"inherit": True, "events": [{"type": "rect", "mode": "erase", "x": 0.125, "y": 0.16, "w": 0.15, "h": 0.15}]},
+            "1": {
+                "inherit": True,
+                "events": [
+                    {"type": "stroke", "mode": "add", "radius": 0.08, "points": [[0.8, 0.2]]},
+                    {"type": "rect", "mode": "add", "x": 0.05, "y": 0.70, "w": 0.20, "h": 0.20},
+                ],
+            },
+            "2": {"inherit": True, "events": [{"type": "polygon", "mode": "add", "points": [[0.7, 0.7], [0.9, 0.7], [0.8, 0.9]]}]},
+        },
+    }
+    res_cached = THSUniversalMaskEditor().run(source, json.dumps(edited_frame_doc), tracking_mode="sam3", grow=0, feather=0)
+    assert len(predict_calls) == 1, "cached seed token reused without redundant frame prediction"
+    assert len(track_calls) == 1
+    assert not any(isinstance(item, _ExecutionBlocker) for item in res_cached["result"])
+    mask_cached = res_cached["result"][0]
+    assert float(mask_cached[0, 5, 5]) == 0.0, "seed-frame manual eraser preserved"
+    assert float(mask_cached[1, 18, 3]) == 1.0, "non-seed manual plain rect preserved"
+    assert float(mask_cached[2, 19, 25]) == 1.0, "non-seed manual pen polygon preserved"
+    meta_cached = res_cached["ui"]["universal_mask_meta"][0]
+    assert meta_cached["sam3"]["track_ready"] is True
+    canonical_cached = json.loads(res_cached["ui"]["universal_mask_data"][0])
+    assert canonical_cached["sam3"]["action"] == "track"
+    assert canonical_cached["sam3"]["seed_token"] == cached_token
+
+    # 2) Stale or missing seed_token (e.g. after server restart / transferred doc) auto-calculates frame -> track
+    # in one pass, even with preview_output=False.
+    sam3_video.clear_sam3_video_cache()
+    predict_calls.clear()
+    track_calls.clear()
+    stale_doc = copy.deepcopy(edited_frame_doc)
+    stale_doc["sam3"]["action"] = "track"
+    stale_doc["sam3"]["seed_token"] = "stale-token-from-old-session"
+    res_stale = THSUniversalMaskEditor().run(
+        source, json.dumps(stale_doc), tracking_mode="sam3", grow=0, feather=0, preview_output=False
+    )
+    assert len(predict_calls) == 1, "stale token triggers single frame re-seed"
+    assert len(track_calls) == 1
+    assert not isinstance(res_stale["result"][0], _ExecutionBlocker)
+    assert isinstance(res_stale["result"][1], _ExecutionBlocker), "preview_output=False still blocks preview output only"
+    stale_meta = res_stale["ui"]["universal_mask_meta"][0]
+    assert stale_meta["sam3"]["track_ready"] is True
+    assert stale_meta["sam3"]["seed_token"] != "stale-token-from-old-session"
+    assert float(res_stale["result"][0][1, 18, 3]) == 1.0
+
+    # 3) Explicit SAM3_FRAME_FULL_PREVIEW preserves frame-only preview and blocks downstream nodes.
+    sam3_video.clear_sam3_video_cache()
+    predict_calls.clear()
+    track_calls.clear()
+    full_frame_req = {
+        "editor_request": mask_nodes.SAM3_FRAME_FULL_PREVIEW,
+        "tracking_mode": "sam3",
+        "source": {"frames": 3, "width": 32, "height": 24, "fingerprint": frame_fingerprint(source)},
+        "sam3": {"action": "frame", "frame": 0, "direction": "both", "prompt": {"frame": 0, "points": [[0.25, 0.25]], "labels": [1]}},
+        "frames": {},
+    }
+    res_frame_only = THSUniversalMaskEditor().run(source, json.dumps(full_frame_req), tracking_mode="sam3", grow=0, feather=0)
+    assert len(predict_calls) == 1
+    assert len(track_calls) == 0, "explicit SAM3_FRAME_FULL_PREVIEW never triggers tracking"
+    assert res_frame_only["ui"]["universal_mask_meta"][0]["sam3"]["track_ready"] is False
+    assert all(isinstance(res_frame_only["result"][i], _ExecutionBlocker) for i in (0, 2, 3, 4, 5))
+
+    # 4) Empty SAM3 and manual-only single-layer SAM3 without prompt still block downstream outputs.
+    empty_res = THSUniversalMaskEditor().run(source, {"tracking_mode": "sam3", "frames": {}}, tracking_mode="sam3", grow=0, feather=0)
+    assert all(isinstance(empty_res["result"][i], _ExecutionBlocker) for i in (0, 2, 3, 4, 5))
+    manual_no_prompt = {
+        "tracking_mode": "sam3",
+        "frames": {"0": {"events": [{"type": "rect", "mode": "add", "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3}]}},
+    }
+    no_prompt_res = THSUniversalMaskEditor().run(source, manual_no_prompt, tracking_mode="sam3", grow=0, feather=0)
+    assert all(isinstance(no_prompt_res["result"][i], _ExecutionBlocker) for i in (0, 2, 3, 4, 5))
+
+    # 5) Multi-layer with active Static subtract layer and enabled/disabled/empty SAM3 layers:
+    # auto-tracks only enabled prompted SAM3 layers, never touches disabled SAM3, and releases final composite.
+    sam3_video.clear_sam3_video_cache()
+    predict_calls.clear()
+    track_calls.clear()
+    ml_doc = {
+        "active_layer_id": "l-cut",
+        "layers": [
+            {
+                "id": "l-sam1",
+                "type": "sam3",
+                "blend": "add",
+                "enabled": True,
+                "start_frame": 0,
+                "end_frame": 2,
+                "sam3": {"action": "frame", "frame": 0, "direction": "both", "seed_token": "", "prompt": {"frame": 0, "points": [[0.25, 0.25]], "labels": [1]}},
+                "frames": {"1": {"inherit": True, "events": [{"type": "rect", "mode": "add", "x": 0.05, "y": 0.70, "w": 0.20, "h": 0.20}]}},
+            },
+            {
+                "id": "l-sam2",
+                "type": "sam3",
+                "blend": "add",
+                "enabled": True,
+                "start_frame": 0,
+                "end_frame": 2,
+                "sam3": {"action": "track", "frame": 0, "direction": "both", "seed_token": "stale-l2", "prompt": {"frame": 0, "points": [[0.75, 0.65]], "labels": [1]}},
+                "frames": {},
+            },
+            {
+                "id": "l-sam-off",
+                "type": "sam3",
+                "blend": "add",
+                "enabled": False,
+                "start_frame": 0,
+                "end_frame": 2,
+                "sam3": {"action": "frame", "frame": 0, "direction": "both", "seed_token": "", "prompt": {"frame": 0, "points": [[0.9, 0.1]], "labels": [1]}},
+                "frames": {},
+            },
+            {
+                "id": "l-sam-empty",
+                "type": "sam3",
+                "blend": "add",
+                "enabled": True,
+                "start_frame": 0,
+                "end_frame": 2,
+                "frames": {},
+            },
+            {
+                "id": "l-cut",
+                "type": "static",
+                "blend": "subtract",
+                "enabled": True,
+                "start_frame": 0,
+                "end_frame": 2,
+                "frames": {"0": {"events": [{"type": "rect", "mode": "add", "x": 0.15, "y": 0.15, "w": 0.15, "h": 0.20}]}},
+            },
+        ],
+    }
+    ml_res = THSUniversalMaskEditor().run(source, json.dumps(ml_doc), tracking_mode="static", grow=0, feather=0)
+    assert len(predict_calls) == 2, "only the two enabled prompted SAM3 layers run seed prediction"
+    assert len(track_calls) == 2, "only the two enabled prompted SAM3 layers run tracking"
+    assert not any(isinstance(item, _ExecutionBlocker) for item in ml_res["result"])
+    ml_mask = ml_res["result"][0]
+    assert float(ml_mask[1, 18, 3]) == 1.0, "SAM3 #1 manual rect preserved"
+    assert float(ml_mask[1, 15, 24]) == 1.0, "SAM3 #2 tracked mask preserved"
+    assert float(ml_mask[1, 6, 6]) == 0.0, "Static subtract layer carved into SAM3 #1"
+    ml_saved = json.loads(ml_res["ui"]["universal_mask_data"][0])
+    assert ml_saved["layers"][0]["sam3"]["action"] == "track" and ml_saved["layers"][0]["sam3"]["seed_token"]
+    assert ml_saved["layers"][1]["sam3"]["action"] == "track" and ml_saved["layers"][1]["sam3"]["seed_token"] != "stale-l2"
+    assert ml_saved["layers"][2]["sam3"]["action"] == "frame"
+

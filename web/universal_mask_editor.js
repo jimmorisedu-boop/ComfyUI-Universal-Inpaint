@@ -50,6 +50,7 @@ const EDITOR_BUILD = "20261126-mask-editor-live-edges";
 const TOOLTIP_SHOW_DELAY_MS = 1400;
 const TOOLTIP_WARM_DELAY_MS = 700;
 const SAM3_FRAME_PREVIEW = "sam3_frame_v1";
+const SAM3_FRAME_FULL_PREVIEW = "sam3_frame_full_v1";
 const MAX_SAM3_OBJECTS = 8;
 let nextEditorInstance = 0;
 
@@ -1990,14 +1991,20 @@ export function createUniversalMaskEditor(node, options = {}) {
     function sam3SeedSignature(frame = state.frame) {
         try { return JSON.stringify({ source: currentSourceKey(), frame, events: sam3SeedEvents(frame) }); } catch (_) { return `${currentSourceKey()}|${frame}`; }
     }
-    function sam3AllSeedSignature() {
-        const objects = sam3Objects();
+    function sam3ObjectsFor(sam3Obj) {
+        return Array.isArray(sam3Obj?.objects) ? sam3Obj.objects : sam3Obj?.prompt ? [sam3Obj.prompt] : [];
+    }
+    function sam3AllSeedSignatureFor(sam3Obj = documentState.sam3, framesObj = documentState.frames) {
+        const objects = sam3ObjectsFor(sam3Obj);
         const legacyBoxes = {};
-        for (const key of Object.keys(documentState.frames || {}).sort((a, b) => Number(a) - Number(b))) {
-            const boxes = parseEvents(documentState.frames[key]).filter(isSam3Box);
+        for (const key of Object.keys(framesObj || {}).sort((a, b) => Number(a) - Number(b))) {
+            const boxes = parseEvents(framesObj[key]).filter(isSam3Box);
             if (boxes.length) legacyBoxes[key] = boxes;
         }
         try { return JSON.stringify({ source: currentSourceKey(), objects, legacyBoxes }); } catch (_) { return currentSourceKey(); }
+    }
+    function sam3AllSeedSignature() {
+        return sam3AllSeedSignatureFor(documentState.sam3, documentState.frames);
     }
     function ensureSam3Document() {
         if (!sam3Mode()) return;
@@ -2010,10 +2017,23 @@ export function createUniversalMaskEditor(node, options = {}) {
         if (stored.seed_token) state.sam3.seedToken = String(stored.seed_token);
         directionSelect.value = stored.direction;
     }
-    function sam3ReadinessSignature({ frame = state.sam3.frame, direction = state.sam3.direction, range = true } = {}) {
-        const start = range ? number(widgetValue(node, "start_frame", 0), 0) : 0;
-        const end = range ? number(widgetValue(node, "end_frame", -1), -1) : -1;
-        const signature = { source: currentSourceKey(), seed: state.sam3.seedToken || documentState.sam3?.seed_token || "", frame: Number.isFinite(Number(frame)) ? Number(frame) : null, edits: sam3AllSeedSignature() };
+    function sam3ReadinessSignature({
+        frame = state.sam3.frame,
+        direction = state.sam3.direction,
+        range = true,
+        seedToken = undefined,
+        sam3Obj = undefined,
+        framesObj = undefined,
+        startFrame = undefined,
+        endFrame = undefined,
+    } = {}) {
+        const start = range ? number(startFrame ?? widgetValue(node, "start_frame", 0), 0) : 0;
+        const end = range ? number(endFrame ?? widgetValue(node, "end_frame", -1), -1) : -1;
+        const seed = seedToken !== undefined ? String(seedToken || "") : (state.sam3.seedToken || documentState.sam3?.seed_token || "");
+        const edits = sam3Obj !== undefined || framesObj !== undefined
+            ? sam3AllSeedSignatureFor(sam3Obj, framesObj)
+            : sam3AllSeedSignature();
+        const signature = { source: currentSourceKey(), seed, frame: Number.isFinite(Number(frame)) ? Number(frame) : null, edits };
         if (range) Object.assign(signature, { direction: sam3Direction(direction), start, end });
         return JSON.stringify(signature);
     }
@@ -2176,24 +2196,99 @@ export function createUniversalMaskEditor(node, options = {}) {
         }
         return false;
     }
+    function layerSam3TrackReady(layer) {
+        if (!layer || layer.type !== "sam3") return false;
+        if (layer.id === activeLayer()?.id) return sam3TrackReady();
+        const saved = state.layerSam3.get(layer.id);
+        return Boolean(saved?.trackReady && (!saved.sourceKey || saved.sourceKey === currentSourceKey()));
+    }
     function hasUntrackedSam3Layer() {
-        const layers = currentLayers();
         const active = activeLayer();
-        if (layers.length <= 1) {
-            if (layers[0]?.enabled === false) return false;
-            return sam3Mode() && !sam3TrackReady();
-        }
-        for (const layer of layers) {
+        for (const layer of currentLayers()) {
             if (layer.enabled === false || layer.type !== "sam3") continue;
-            if (layer.id === active?.id) {
-                if (layerSam3Prompted(layer) && !sam3TrackReady()) return true;
-            } else {
-                const saved = state.layerSam3.get(layer.id);
-                const ready = Boolean(saved?.trackReady && (!saved.sourceKey || saved.sourceKey === currentSourceKey()));
-                if (layerSam3Prompted(layer) && !ready) return true;
+            const targetSam3 = layer.id === active?.id ? documentState.sam3 : layer.sam3;
+            const targetFrames = layer.id === active?.id ? documentState.frames : layer.frames;
+            if (layerSam3Prompted({ ...layer, sam3: targetSam3, frames: targetFrames }) && !layerSam3TrackReady(layer)) {
+                return true;
             }
         }
         return false;
+    }
+    function queueBlockedByEmptyMask() {
+        const layers = currentLayers();
+        const active = activeLayer();
+        const effectiveOf = (layer) => (layer?.id === active?.id
+            ? { ...layer, type: safeMode(node, documentState), sam3: documentState.sam3, frames: documentState.frames }
+            : layer);
+        if (layers.length <= 1) {
+            const only = effectiveOf(layers[0]);
+            if (only?.enabled === false) return false;
+            return sam3Mode() && !layerSam3Prompted(only);
+        }
+        const enabled = layers.filter((layer) => layer.enabled !== false).map(effectiveOf);
+        if (!enabled.length || !enabled.some((layer) => layer.type === "sam3")) return false;
+        return !enabled.some((layer) => (layer.type === "sam3" ? layerSam3Prompted(layer) : layerHasContent(layer)));
+    }
+    function sam3LayerHasManualEdits(layer, framesOverride = null) {
+        if (!layer || layer.enabled === false || layer.type !== "sam3") return false;
+        const framesObj = framesOverride ?? layer.frames;
+        for (const bucket of Object.values(framesObj || {})) {
+            if (parseEvents(bucket).some((ev) => !isSam3Box(ev))) return true;
+        }
+        return false;
+    }
+    function hasManualSam3Edits() {
+        const active = activeLayer();
+        return currentLayers().some((layer) => {
+            if (layer.enabled === false || layer.type !== "sam3") return false;
+            const targetSam3 = layer.id === active?.id ? documentState.sam3 : layer.sam3;
+            const targetFrames = layer.id === active?.id ? documentState.frames : layer.frames;
+            return layerSam3Prompted({ ...layer, sam3: targetSam3, frames: targetFrames })
+                && sam3LayerHasManualEdits(layer, targetFrames);
+        });
+    }
+    function prepareSam3LayersForTrack() {
+        const layers = currentLayers();
+        const active = syncActiveLayerToList(documentState, {
+            mode: safeMode(node, documentState),
+            startFrame: widgetValue(node, "start_frame", 0),
+            endFrame: widgetValue(node, "end_frame", -1),
+        });
+        let activePromoted = false;
+        let promotedCount = 0;
+        for (const layer of layers) {
+            if (layer.enabled === false || layer.type !== "sam3" || !layerSam3Prompted(layer)) continue;
+            const existing = layer.sam3 && typeof layer.sam3 === "object" ? layer.sam3 : {};
+            const defaultFrame = layer.id === active?.id
+                ? (Number.isFinite(Number(state.sam3.frame)) ? Math.max(0, Math.round(Number(state.sam3.frame))) : state.frame)
+                : Math.max(0, Math.round(Number(layer.start_frame ?? 0)));
+            const nextFrame = Number.isFinite(Number(existing.frame)) ? Math.max(0, Math.round(Number(existing.frame))) : defaultFrame;
+            const nextDirection = sam3Direction(existing.direction || (layer.id === active?.id ? directionSelect.value : "both"));
+            const nextToken = layer.id === active?.id
+                ? String(existing.seed_token || state.sam3.seedToken || "")
+                : String(existing.seed_token || state.layerSam3.get(layer.id)?.seedToken || "");
+            layer.sam3 = {
+                ...existing,
+                action: "track",
+                frame: nextFrame,
+                direction: nextDirection,
+                seed_token: nextToken,
+            };
+            promotedCount += 1;
+            if (layer.id === active?.id) {
+                activePromoted = true;
+                documentState.sam3 = clone(layer.sam3);
+                state.sam3.frame = nextFrame;
+                state.sam3.direction = nextDirection;
+                state.sam3.seedToken = nextToken;
+                const savedActive = state.layerSam3.get(layer.id);
+                if (savedActive) state.layerSam3.set(layer.id, { ...savedActive, frame: nextFrame, direction: nextDirection, seedToken: nextToken, pendingAction: "track" });
+            } else {
+                const savedCompanion = state.layerSam3.get(layer.id);
+                if (savedCompanion) state.layerSam3.set(layer.id, { ...savedCompanion, frame: nextFrame, direction: nextDirection, seedToken: nextToken, pendingAction: "track" });
+            }
+        }
+        return { activePromoted, promotedCount };
     }
     function saveCurrentLayerState() {
         const active = syncActiveLayerToList(documentState, {
@@ -2524,11 +2619,13 @@ export function createUniversalMaskEditor(node, options = {}) {
         const frameReady = sam3FrameReady();
         const trackReady = sam3TrackReady();
         const untrackedSam3 = hasUntrackedSam3Layer();
+        const emptySam3Blocked = queueBlockedByEmptyMask();
+        const manualSam3Edits = untrackedSam3 && hasManualSam3Edits();
         calculateFrame.setAttribute("data-next-action", String(modeIsSam3 && !frameReady));
         trackVideo.setAttribute("data-next-action", String(modeIsSam3 && frameReady && !trackReady));
         prepare.setAttribute("data-next-action", String(!modeIsSam3));
-        queue.setAttribute("data-next-action", String(!untrackedSam3 && (modeIsSam3 ? trackReady : Boolean(state.metadata?.has_mask))));
-        queue.disabled = Boolean(actionBlocked() || state.pendingQueue || untrackedSam3);
+        queue.setAttribute("data-next-action", String(!emptySam3Blocked && !untrackedSam3 && (modeIsSam3 ? (trackReady || Boolean(state.metadata?.has_mask)) : Boolean(state.metadata?.has_mask))));
+        queue.disabled = Boolean(actionBlocked() || state.pendingQueue || emptySam3Blocked);
         const sam3Pending = Boolean(state.pendingPreview && String(state.pendingPreview.kind || "").startsWith("sam3_"));
         const sourceLoaded = Boolean(state.source) || state.frameItems.size > 0;
         const frameActionLabel = sourceLoaded ? "Рассчитать кадр" : "Загрузить кадры";
@@ -2565,16 +2662,32 @@ export function createUniversalMaskEditor(node, options = {}) {
         updateMaskSettingTooltips();
         syncMaskSettingsInputs({ skipInput: typeof document !== "undefined" ? document.activeElement : null });
         toolToolbarController.refresh();
-        const queueTip = untrackedSam3 && !modeIsSam3
-            ? "Есть неотслеженный слой SAM3 — выберите его и нажмите «Отследить видео»"
-            : modeIsSam3
-                ? (trackReady ? "Трек готов · нажмите, чтобы запустить граф ComfyUI" : !untrackedSam3 ? "Можно запускать граф (активный слой SAM3 пуст, сработают остальные слои)" : frameReady ? "Кадр готов · сначала нажмите «Отследить видео»" : "Сначала рассчитайте кадр SAM3 и выполните трекинг")
-                : "Запустить граф ComfyUI с готовой маской (подготовка выше не запускает полный граф)";
-        queueHint.textContent = untrackedSam3 && !modeIsSam3
-            ? "Есть неотслеженный слой SAM3 — выберите его и нажмите «Отследить видео»"
-            : modeIsSam3
-                ? (trackReady ? "Трек готов · можно запускать граф" : !untrackedSam3 ? "Можно запускать граф" : frameReady ? "Кадр готов · нажмите «Отследить видео»" : "Сначала рассчитайте кадр SAM3")
-                : "Подготовка не запускает полный граф";
+        const queueTip = emptySam3Blocked
+            ? "Сначала рассчитайте кадр SAM3 или выделите объект, чтобы запустить граф ComfyUI"
+            : untrackedSam3 && !modeIsSam3
+                ? "Есть необновлённый слой SAM3 — при запуске графа он будет автоматически перетрекнут с учётом правок"
+                : modeIsSam3
+                    ? (trackReady
+                        ? "Трек готов · нажмите, чтобы запустить граф ComfyUI"
+                        : !untrackedSam3
+                            ? "Можно запускать граф (активный слой SAM3 пуст, сработают остальные слои)"
+                            : (frameReady || manualSam3Edits)
+                                ? "Можно запускать граф: правки поверх SAM3 будут автоматически учтены и перетрекнуты при запуске (или нажмите «Отследить видео» для предпросмотра)"
+                                : "Можно запускать граф: SAM3 автоматически рассчитает кадр и выполнит трекинг при запуске (или нажмите «Рассчитать кадр» для предпросмотра)")
+                    : "Запустить граф ComfyUI с готовой маской (подготовка выше не запускает полный граф)";
+        queueHint.textContent = emptySam3Blocked
+            ? "Сначала рассчитайте кадр SAM3"
+            : untrackedSam3 && !modeIsSam3
+                ? "Слой SAM3 будет перетрекнут при запуске графа"
+                : modeIsSam3
+                    ? (trackReady
+                        ? "Трек готов · можно запускать граф"
+                        : !untrackedSam3
+                            ? "Можно запускать граф"
+                            : (frameReady || manualSam3Edits)
+                                ? "Правки поверх SAM3 учтутся и перетрекнутся при запуске графа"
+                                : "SAM3 рассчитается и отследит видео при запуске графа")
+                    : "Подготовка не запускает полный граф";
         setTooltip(queue, queueTip);
         setTooltip(queueWrap, queueTip);
         cropControls?.refresh(Boolean(state.pendingPreview || state.pendingQueue));
@@ -2882,7 +2995,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         setStatus(
             !documentChanged
                 ? `${historyAction} — предпросмотр обновлён.`
-                : `${historyAction}. ${sam3FrameReady() ? "Нажмите «Отследить видео», чтобы применить правки." : "Обновите маску для проверки результата."}`,
+                : `${historyAction}. ${sam3Mode() ? (sam3FrameReady() || layerSam3Prompted(activeLayer()) ? "Правки поверх SAM3 учтутся и перетрекнутся при запуске графа (или нажмите «Отследить видео»)." : "Выделите объект или обновите маску.") : "Обновите маску для проверки результата."}`,
             !documentChanged && !wasStale ? "ready" : "dirty",
         );
         return true;
@@ -3842,11 +3955,24 @@ export function createUniversalMaskEditor(node, options = {}) {
             empty.textContent = "";
             if (state.mismatchBlocked && state.sourceMismatch) setStatus(mismatchMessage(state.sourceMismatch), "warn");
             else if (sam3Mode() && sam3TrackReady()) setStatus("Трекинг SAM3 готов. Проверьте кадры и запускайте граф.", "ready");
-            else if (sam3Mode() && sam3FrameReady()) setStatus("Кадр SAM3 готов. Нажмите «Отследить видео» для полного трека.", "ready");
+            else if (sam3Mode() && sam3FrameReady()) {
+                if (needsUpdate || hasManualSam3Edits()) {
+                    setStatus("Правки поверх SAM3 сохранены — они учтутся и перетрекнутся при запуске графа (или нажмите «Отследить видео»).", "dirty");
+                } else {
+                    setStatus("Кадр SAM3 готов. Можно сразу запускать граф или нажать «Отследить видео» для предпросмотра.", "ready");
+                }
+            }
             else {
                 const refreshAction = sam3Mode() ? "Отследить видео" : "Рассчитать маску";
-                const emptyHint = sam3Mode() ? "Кликните по объекту, чтобы увидеть выделение. Трекинг запускается отдельно." : "Нарисуйте маску на опорном кадре, затем нажмите «Рассчитать маску».";
-                setStatus(refinementFailure ? `Уточнение не удалось: ${refinementFailure}. Можно отменить рамку, выбрать другой метод или рисовать кистью.` : needsUpdate ? `Маска изменена. Нажмите «${refreshAction}» для проверки результата.` : state.metadata?.has_mask ? "Маска рассчитана. Пролистайте кадры или включите воспроизведение для проверки." : emptyHint, refinementFailure ? "error" : needsUpdate ? "dirty" : "ready");
+                const emptyHint = sam3Mode()
+                    ? (layerSam3Prompted(activeLayer())
+                        ? "SAM3 рассчитается и отследит видео при запуске графа (или нажмите «Рассчитать кадр» для предпросмотра)."
+                        : "Кликните по объекту, чтобы увидеть выделение. Трекинг запускается отдельно.")
+                    : "Нарисуйте маску на опорном кадре, затем нажмите «Рассчитать маску».";
+                const dirtyHint = sam3Mode() && layerSam3Prompted(activeLayer())
+                    ? "Правки поверх SAM3 учтутся и перетрекнутся при запуске графа (или нажмите «Отследить видео»)."
+                    : `Маска изменена. Нажмите «${refreshAction}» для проверки результата.`;
+                setStatus(refinementFailure ? `Уточнение не удалось: ${refinementFailure}. Можно отменить рамку, выбрать другой метод или рисовать кистью.` : needsUpdate ? dirtyHint : state.metadata?.has_mask ? "Маска рассчитана. Пролистайте кадры или включите воспроизведение для проверки." : emptyHint, refinementFailure ? "error" : needsUpdate ? "dirty" : "ready");
             }
             updateReadouts(); draw();
             if (!state.playing) diagnostics.record("frame.ready", { frame, sourceSize: [sourceImage.naturalWidth, sourceImage.naturalHeight], hasMask: Boolean(maskImage), layout: layoutSnapshot() });
@@ -4107,12 +4233,16 @@ export function createUniversalMaskEditor(node, options = {}) {
             documentState.sam3 = { ...(documentState.sam3 || {}), action: state.sam3.trackReady ? "track" : "frame", frame: returnedFrame, direction: state.sam3.direction, seed_token: state.sam3.seedToken };
             commit({ markDirty: false, sam3Action: state.sam3.trackReady ? "track" : "frame" });
         } else if (meta.frame_ready || meta.track_ready) {
-            // A configured workflow can reopen with metadata from a previous
-            // run. Accept it only when its token/source still match.
-            state.sam3.frameReady = Boolean(meta.frame_ready && tokenMatches);
-            state.sam3.trackReady = Boolean(meta.track_ready && tokenMatches && state.sam3.frameReady);
+            // Live queue / ComfyUI execution returns the authoritative token
+            // and readiness even when the backend recalculated frame -> track.
+            const hasToken = Boolean(returnedToken || tokenMatches);
+            state.sam3.frameReady = Boolean(meta.frame_ready && hasToken);
+            state.sam3.trackReady = Boolean(meta.track_ready && hasToken && state.sam3.frameReady);
             state.sam3.frameSignature = state.sam3.frameReady ? sam3ReadinessSignature({ frame: returnedFrame, direction: state.sam3.direction, range: false }) : "";
             state.sam3.trackSignature = state.sam3.trackReady ? sam3ReadinessSignature({ frame: returnedFrame, direction: state.sam3.direction, range: true }) : "";
+            state.sam3.pendingAction = state.sam3.trackReady ? "track" : "frame";
+            documentState.sam3 = { ...(documentState.sam3 || {}), action: state.sam3.trackReady ? "track" : "frame", frame: returnedFrame, direction: state.sam3.direction, seed_token: state.sam3.seedToken };
+            commit({ markDirty: false, sam3Action: state.sam3.trackReady ? "track" : "frame" });
         }
         if (state.sam3.error) { state.sam3.frameReady = false; state.sam3.trackReady = false; state.sam3.frameSignature = ""; state.sam3.trackSignature = ""; }
     }
@@ -4189,7 +4319,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             setStatus("Предпросмотр относится к другому кадру или источнику. Загрузите кадры заново.", "warn");
             return { stale: true, hasPreview: state.previews.size > 0, hasMask: false };
         }
-        const completedRequestKind = state.pendingRequestKind;
+        const completedRequestKind = options.completedRequestKind || state.pendingRequestKind;
         state.pendingPreview = null;
         state.pendingPromptId = null;
         state.pendingRequestKind = "";
@@ -4234,6 +4364,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                 ? String(enabledServerLayers[0].id || "")
                 : "";
             const layers = currentLayers();
+            let companionSam3Updated = false;
             for (const item of rawMeta.layers) {
                 if (!item || typeof item !== "object") continue;
                 const layerId = String(item.id || "");
@@ -4245,23 +4376,70 @@ export function createUniversalMaskEditor(node, options = {}) {
                 }
                 const localLayer = layers.find((entry) => entry.id === layerId);
                 if (localLayer?.type === "sam3" && item.sam3 && typeof item.sam3 === "object") {
+                    const prevLayerAction = String(localLayer.sam3?.action || "");
+                    const prevLayerToken = String(localLayer.sam3?.seed_token || "");
                     const returnedToken = String(item.sam3.seed_token || "");
                     if (returnedToken) {
+                        if (returnedToken !== prevLayerToken) {
+                            companionSam3Updated = true;
+                        }
                         localLayer.sam3 = { ...(localLayer.sam3 || {}), seed_token: returnedToken };
                     }
                     if (layerId !== currentActiveLayer?.id) {
                         const prev = state.layerSam3.get(layerId) || {};
+                        const itemFrame = Number.isFinite(Number(item.sam3.frame)) ? Math.max(0, Math.round(Number(item.sam3.frame))) : (prev.frame ?? 0);
+                        const itemDir = sam3Direction(item.sam3.direction || localLayer.sam3?.direction || prev.direction || "both");
+                        const nextToken = returnedToken || String(prev.seedToken || "");
+                        const itemFrameReady = Boolean(item.sam3.frame_ready && nextToken);
+                        const itemTrackReady = Boolean(item.sam3.track_ready && itemFrameReady);
+                        if (itemTrackReady || itemFrameReady) {
+                            const nextAction = itemTrackReady ? "track" : "frame";
+                            if (prevLayerAction !== nextAction || prevLayerToken !== nextToken) {
+                                companionSam3Updated = true;
+                            }
+                            localLayer.sam3 = {
+                                ...(localLayer.sam3 || {}),
+                                action: nextAction,
+                                frame: itemFrame,
+                                direction: itemDir,
+                                ...(nextToken ? { seed_token: nextToken } : {}),
+                            };
+                        }
                         state.layerSam3.set(layerId, {
                             ...prev,
-                            frameReady: Boolean(item.sam3.frame_ready),
-                            trackReady: Boolean(item.sam3.track_ready),
-                            frame: Number.isFinite(Number(item.sam3.frame)) ? Math.max(0, Math.round(Number(item.sam3.frame))) : (prev.frame ?? 0),
-                            seedToken: returnedToken || String(prev.seedToken || ""),
-                            direction: sam3Direction(item.sam3.direction || localLayer.sam3?.direction || prev.direction || "both"),
+                            frameReady: itemFrameReady,
+                            trackReady: itemTrackReady,
+                            frame: itemFrame,
+                            seedToken: nextToken,
+                            direction: itemDir,
                             computedFrames: Array.isArray(item.sam3.computed_frames) ? clone(item.sam3.computed_frames) : (prev.computedFrames || []),
                             error: typeof item.sam3.error === "string" ? item.sam3.error : "",
                             sourceKey: currentSourceKey(nextSource || state.source),
-                            pendingAction: item.sam3.track_ready ? "track" : "frame",
+                            frameSignature: itemFrameReady
+                                ? sam3ReadinessSignature({
+                                    frame: itemFrame,
+                                    direction: itemDir,
+                                    range: false,
+                                    seedToken: nextToken,
+                                    sam3Obj: localLayer.sam3,
+                                    framesObj: localLayer.frames,
+                                    startFrame: localLayer.start_frame,
+                                    endFrame: localLayer.end_frame,
+                                })
+                                : "",
+                            trackSignature: itemTrackReady
+                                ? sam3ReadinessSignature({
+                                    frame: itemFrame,
+                                    direction: itemDir,
+                                    range: true,
+                                    seedToken: nextToken,
+                                    sam3Obj: localLayer.sam3,
+                                    framesObj: localLayer.frames,
+                                    startFrame: localLayer.start_frame,
+                                    endFrame: localLayer.end_frame,
+                                })
+                                : "",
+                            pendingAction: itemTrackReady ? "track" : "frame",
                         });
                     }
                 }
@@ -4275,6 +4453,9 @@ export function createUniversalMaskEditor(node, options = {}) {
                         state.serverLayerSignatures.set(layerId, layerContentSignature(localLayer));
                     }
                 }
+            }
+            if (companionSam3Updated) {
+                commit({ markDirty: false });
             }
         } else if (currentActiveLayer && currentActiveLayer.enabled !== false) {
             state.serverSingleLayerId = currentActiveLayer.id;
@@ -4361,8 +4542,8 @@ export function createUniversalMaskEditor(node, options = {}) {
             const frameStatusMsg = !state.sam3.frameReady
                 ? (state.sam3.error || "Кадр SAM3 не готов: кликните по объекту или задайте рамку и повторите расчёт.")
                 : rawMeta?.sam3?.keep_existing_mask
-                    ? `Точка исключения сохранена на кадре ${state.frame + 1} — нажмите «Отследить видео», чтобы пересчитать маску.`
-                    : "Объект выделен. Уточните точками +/− или нажмите «Отследить видео».";
+                    ? `Точка исключения сохранена на кадре ${state.frame + 1} — можно запускать граф или нажать «Отследить видео» для предпросмотра.`
+                    : "Объект выделен. Уточните точками +/−, правьте кистью или запускайте граф (для предпросмотра нажмите «Отследить видео»).";
             setStatus(frameStatusMsg, state.sam3.frameReady ? "ready" : "warn");
             if (state.frameItems.size) loadFrame(state.frame, { generation: state.loadGeneration }); else draw();
         } else if (completedRequestKind === "sam3_track") {
@@ -4386,8 +4567,12 @@ export function createUniversalMaskEditor(node, options = {}) {
             runtimeEvent({ ...output, prompt_id: output.prompt_id || output.promptId }, output.execution_interrupted ? "execution_interrupted" : "execution_error");
             return { execution_error: true };
         }
-        if (state.pendingQueue && output?.prompt_id && String(output.prompt_id) === String(state.pendingQueue.promptId)) finishPending("queue");
-        return ingestOutput(output);
+        let completedRequestKindOverride = "";
+        if (state.pendingQueue && output?.prompt_id && String(output.prompt_id) === String(state.pendingQueue.promptId)) {
+            completedRequestKindOverride = "queue";
+            finishPending("queue");
+        }
+        return ingestOutput(output, { completedRequestKind: completedRequestKindOverride });
     }
 
     function addEvent(event, label = "Изменение") {
@@ -4422,8 +4607,9 @@ export function createUniversalMaskEditor(node, options = {}) {
             bucket.inherit = true;
         }
         state.refinementError = "";
-        pushHistory(label); commit({ markDirty: true }); updateReadouts(); updateActionAvailability(); draw();
-        if (sam3Mode() && !isSam3Seed) invalidateSam3({ track: true, reason: "Покадровая правка требует повторного трекинга." });
+        pushHistory(label); commit({ markDirty: true });
+        if (sam3Mode() && !isSam3Seed) invalidateSam3({ track: true, reason: "Покадровая правка будет автоматически учтена и перетрекнута при запуске графа." });
+        updateReadouts(); updateActionAvailability(); draw();
         if (event?.mode === "erase" && (activeLayer()?.blend || "add") === "add" && hasOtherEnabledLayers()) {
             const emptyOwnLayer = events.length === 1 && bucket.inherit !== true && !(sam3Mode() && hasSam3Seed(state.frame));
             if (emptyOwnLayer) {
@@ -4610,8 +4796,8 @@ export function createUniversalMaskEditor(node, options = {}) {
         writeSam3Objects(objects, clamp(object, 0, Math.max(0, objects.length - 1)), removeObject ? "Объект SAM3 удалён" : "Точка SAM3 удалена", { keepMask: keepMaskOnDelete });
         if (objects.length && hasSam3Seed(state.frame)) requestSam3("frame");
         else if (objects.length) {
-            invalidateSam3({ track: true, reason: "Точка уточнения удалена — обновите трекинг." });
-            setStatus("Точка уточнения удалена. Нажмите «Отследить видео», чтобы обновить маску.", "dirty");
+            invalidateSam3({ track: true, reason: "Точка уточнения удалена — изменения перетрекнутся при запуске или по кнопке «Отследить видео»." });
+            setStatus("Точка уточнения удалена. Можно сразу запускать граф или нажать «Отследить видео».", "dirty");
         } else setStatus("Выделение очищено. Кликните по следующему объекту.", "dirty");
     }
 
@@ -4628,7 +4814,12 @@ export function createUniversalMaskEditor(node, options = {}) {
         const accepted = addEvent({ type: "polygon", mode: penMode, points }, state.penErase ? "Контур пером (вычитание)" : "Контур пером добавлен");
         state.penPath = [];
         if (accepted && !state.lastEditWarned) {
-            setStatus(`Контур пером (${state.penErase ? "вырезание" : "добавление"}) сохранён на кадре ${state.frame + 1}. Нажмите «${sam3Mode() ? "Отследить видео" : "Рассчитать маску"}», чтобы проверить результат.`, "dirty");
+            setStatus(
+                sam3Mode()
+                    ? `Контур пером (${state.penErase ? "вырезание" : "добавление"}) сохранён на кадре ${state.frame + 1}. Правки поверх SAM3 учтутся и перетрекнутся при запуске графа (или нажмите «Отследить видео»).`
+                    : `Контур пером (${state.penErase ? "вырезание" : "добавление"}) сохранён на кадре ${state.frame + 1}. Нажмите «Рассчитать маску», чтобы проверить результат.`,
+                "dirty",
+            );
         }
         draw();
     }
@@ -4646,13 +4837,21 @@ export function createUniversalMaskEditor(node, options = {}) {
         if (active.type === "stroke" && active.points.length) {
             const accepted = addEvent(active, active.mode === "erase" ? "Ластик" : "Кисть");
             if (accepted && !state.lastEditWarned) {
-                setStatus(`Правка сохранена на кадре ${state.frame + 1}. Нажмите «${sam3Mode() ? "Отследить видео" : "Рассчитать маску"}», чтобы проверить результат.`, "dirty");
+                setStatus(
+                    sam3Mode()
+                        ? `Правка сохранена на кадре ${state.frame + 1}. Правки поверх SAM3 учтутся и перетрекнутся при запуске графа (или нажмите «Отследить видео»).`
+                        : `Правка сохранена на кадре ${state.frame + 1}. Нажмите «Рассчитать маску», чтобы проверить результат.`,
+                    "dirty",
+                );
             }
         } else if (active.type === "rect" && state.ghost) {
             const rect = state.ghost;
             if (rect.w > .002 && rect.h > .002) {
                 const accepted = addEvent(rect, rect.refine ? "Рамка выделения добавлена" : "Прямоугольник добавлен");
                 if (accepted && rect.refine) setStatus(`Рамка сохранена. Проверьте её или отмените правку, затем нажмите «${sam3Mode() ? "Рассчитать кадр" : "Рассчитать маску"}».`, "dirty");
+                else if (accepted && !state.lastEditWarned && sam3Mode()) {
+                    setStatus(`Прямоугольник сохранён на кадре ${state.frame + 1}. Правки поверх SAM3 учтутся и перетрекнутся при запуске графа (или нажмите «Отследить видео»).`, "dirty");
+                }
             }
         }
         state.ghost = null; draw();
@@ -4896,7 +5095,7 @@ export function createUniversalMaskEditor(node, options = {}) {
     directionSelect.addEventListener("change", () => {
         if (!sam3Mode() || state.mismatchBlocked) { directionSelect.value = sam3Direction(documentState.sam3?.direction || "both"); return; }
         const direction = sam3Direction(directionSelect.value); documentState.sam3 = { ...(documentState.sam3 || {}), action: documentState.sam3?.action || "frame", frame: state.sam3.frame ?? state.frame, direction, seed_token: state.sam3.seedToken || documentState.sam3?.seed_token || "" }; state.sam3.direction = direction;
-        invalidateSam3({ track: true, reason: "Направление изменилось — повторите трекинг видео." }); pushHistory("Направление трекинга"); commit({ markDirty: true }); updateReadouts(); updateActionAvailability();
+        invalidateSam3({ track: true, reason: "Направление изменилось — трекинг обновится при запуске графа или по кнопке «Отследить видео»." }); pushHistory("Направление трекинга"); commit({ markDirty: true }); updateReadouts(); updateActionAvailability();
     });
     for (const [name, input] of Object.entries(maskSettingsInputs)) {
         const range = maskSettingsRanges[name];
@@ -5116,7 +5315,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                 state.resetBlank = true;
                 invalidateSam3({ frame: true, track: true, reason: "Выделение на текущем кадре очищено." });
             } else {
-                invalidateSam3({ track: true, reason: "Покадровая правка требует повторного трекинга." });
+                invalidateSam3({ track: true, reason: "Покадровая правка будет автоматически учтена и перетрекнута при запуске графа." });
             }
         }
         pushHistory(`Кадр ${state.frame + 1} очищен`);
@@ -5136,7 +5335,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                 documentState.sam3 = { ...(documentState.sam3 || {}), action: "frame", frame: state.frame, seed_token: state.sam3.seedToken };
                 delete documentState.sam3.prompt;
                 invalidateSam3({ frame: true, track: true, reason: "Скопирована новая рамка SAM3." });
-            } else invalidateSam3({ track: true, reason: "Скопированы ручные правки — обновите трекинг." });
+            } else invalidateSam3({ track: true, reason: "Скопированы ручные правки — они учтутся и перетрекнутся при запуске графа." });
         }
         pushHistory(`Ключ ${sourceFrame + 1} скопирован в ${state.frame + 1}`);
         commit({ markDirty: true }); updateReadouts(); draw();
@@ -5170,8 +5369,8 @@ export function createUniversalMaskEditor(node, options = {}) {
         });
         if (currentLayers().length > 1) commit({ markDirty: true });
     };
-    const applyStartRange = () => { if (state.mismatchBlocked) { updateReadouts(); return; } const value = clamp(Math.round(number(startInput.value, 1)) - 1, 0, state.frameCount - 1); setWidget(node, "start_frame", value); markRangeDirty(); syncRangeToActiveLayer(); if (sam3Mode()) invalidateSam3({ track: true, reason: "Диапазон изменился — повторите трекинг видео." }); updateReadouts(); updateActionAvailability(); };
-    const applyEndRange = () => { if (state.mismatchBlocked) { updateReadouts(); return; } const value = clamp(Math.round(number(endInput.value, state.frameCount)) - 1, 0, state.frameCount - 1); setWidget(node, "end_frame", value); markRangeDirty(); syncRangeToActiveLayer(); if (sam3Mode()) invalidateSam3({ track: true, reason: "Диапазон изменился — повторите трекинг видео." }); updateReadouts(); updateActionAvailability(); };
+    const applyStartRange = () => { if (state.mismatchBlocked) { updateReadouts(); return; } const value = clamp(Math.round(number(startInput.value, 1)) - 1, 0, state.frameCount - 1); setWidget(node, "start_frame", value); markRangeDirty(); syncRangeToActiveLayer(); if (sam3Mode()) invalidateSam3({ track: true, reason: "Диапазон изменился — трекинг обновится при запуске графа или по кнопке «Отследить видео»." }); updateReadouts(); updateActionAvailability(); };
+    const applyEndRange = () => { if (state.mismatchBlocked) { updateReadouts(); return; } const value = clamp(Math.round(number(endInput.value, state.frameCount)) - 1, 0, state.frameCount - 1); setWidget(node, "end_frame", value); markRangeDirty(); syncRangeToActiveLayer(); if (sam3Mode()) invalidateSam3({ track: true, reason: "Диапазон изменился — трекинг обновится при запуске графа или по кнопке «Отследить видео»." }); updateReadouts(); updateActionAvailability(); };
     startInput.addEventListener("change", applyStartRange);
     endInput.addEventListener("change", applyEndRange);
     startInput.addEventListener("keydown", (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { applyStartRange(); event.preventDefault?.(); event.stopPropagation?.(); } });
@@ -5290,13 +5489,16 @@ export function createUniversalMaskEditor(node, options = {}) {
                 const prompt = await app.graphToPrompt(app.graph || app.graph?.rootGraph);
                 if (state.pendingPreview !== pending) return false;
                 const scoped = previewPrompt(prompt, node.id);
-                if (framePatch) {
+                if (framePatch || sam3Action === "frame") {
                     const id = String(node.id);
                     scoped.output[id] = {
                         ...scoped.output[id],
                         inputs: {
                             ...scoped.output[id].inputs,
-                            mask_data: JSON.stringify({ ...JSON.parse(pending.snapshot), editor_request: SAM3_FRAME_PREVIEW }),
+                            mask_data: JSON.stringify({
+                                ...JSON.parse(pending.snapshot),
+                                editor_request: framePatch ? SAM3_FRAME_PREVIEW : SAM3_FRAME_FULL_PREVIEW,
+                            }),
                         },
                     };
                 }
@@ -5369,18 +5571,20 @@ export function createUniversalMaskEditor(node, options = {}) {
             return false;
         }
         if (actionBlocked()) return false;
-        if (hasUntrackedSam3Layer()) {
-            const nextStep = sam3Mode() && sam3FrameReady() ? "«Отследить видео»" : "«Рассчитать кадр», затем «Отследить видео»";
-            setStatus(`В редакторе маски нажмите ${nextStep}.`, "warn");
+        if (queueBlockedByEmptyMask()) {
+            setStatus("Сначала выделите объект SAM3 (клик или рамка), затем запускайте граф.", "warn");
             return false;
         }
         stopPlayback();
-        if (!commit()) return false;
+        const needsRetrack = hasUntrackedSam3Layer();
+        const hasManualEdits = needsRetrack && hasManualSam3Edits();
+        const { activePromoted } = prepareSam3LayersForTrack();
+        if (!commit(activePromoted ? { sam3Action: "track" } : {})) return false;
         if (!app?.queuePrompt) {
             setStatus("Очередь ComfyUI недоступна. Маска сохранена.", "warn");
             return false;
         }
-        state.pendingQueue = { promptId: null, revision: state.editRevision, snapshot: widgetSnapshot(node), submittedAt: Date.now() };
+        state.pendingQueue = { promptId: null, revision: state.editRevision, snapshot: widgetSnapshot(node), submittedAt: Date.now(), sam3AutoTrack: needsRetrack };
         state.pendingRequestKind = "queue";
         updateActionAvailability();
         try {
@@ -5388,7 +5592,14 @@ export function createUniversalMaskEditor(node, options = {}) {
             if (result === false) throw new Error("Проверьте ошибки графа в ComfyUI.");
             setPendingPromptId("queue", result);
             if (!state.pendingQueue?.promptId) finishPending("queue");
-            setStatus("Граф поставлен в очередь.", "ok");
+            setStatus(
+                needsRetrack
+                    ? (hasManualEdits
+                        ? "Граф поставлен в очередь — правки поверх SAM3 учтутся и перетрекнутся при запуске."
+                        : "Граф поставлен в очередь — SAM3 выполнит трекинг при запуске.")
+                    : "Граф поставлен в очередь.",
+                "ok",
+            );
             return true;
         } catch (error) {
             finishPending("queue");

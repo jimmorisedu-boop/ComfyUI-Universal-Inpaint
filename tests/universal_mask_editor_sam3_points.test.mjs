@@ -107,7 +107,7 @@ assert.deepEqual(editor.state.frameItems.get(1), { source: "existing-next-frame.
 assert.equal((await editor.applyExecuted({ universal_mask_frame_patch: [patch] })).stale,true,"a patch without an active request is ignored");
 sourceFrame();
 assert.equal(button(editor.root,"Отследить видео").disabled,false);
-assert.equal(button(editor.root,"Запустить граф").disabled,true);
+assert.equal(button(editor.root,"Запустить граф").disabled,false,"graph queue is available for 1-click auto-track after point seed");
 assert.equal(submitted.length,1,"preview result never starts tracking automatically");
 button(editor.root,"Добавить к объекту").click();click(200,100);await tick();
 assert.deepEqual(editor.document.sam3.prompt.labels,[1,1]);
