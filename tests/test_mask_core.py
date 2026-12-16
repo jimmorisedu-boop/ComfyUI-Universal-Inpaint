@@ -1315,4 +1315,134 @@ def test_sam3_box_object_allows_negative_only_same_frame_refinement():
         parse_mask_data(bad_doc, images.shape[0], width=images.shape[2], height=images.shape[1])
 
 
+def test_normalize_stabilize_settings_validation_and_canonical_serialization():
+    import json
+    import ths_universal_inpaint.mask_core as core
+
+    assert core.normalize_stabilize_settings(None) is None
+    assert core.normalize_stabilize_settings({}) == {"strength": 0, "mode": "smooth"}
+    assert core.normalize_stabilize_settings({"strength": 3, "mode": "envelope"}) == {
+        "strength": 3,
+        "mode": "envelope",
+    }
+    assert core.normalize_stabilize_settings({"strength": 5, "mode": " Smooth "}) == {
+        "strength": 5,
+        "mode": "smooth",
+    }
+
+    for bad in (
+        "invalid",
+        123,
+        {"strength": -1},
+        {"strength": 6},
+        {"strength": True},
+        {"strength": "2"},
+        {"mode": "unknown"},
+        {"mode": 1},
+    ):
+        with pytest.raises(MaskDataError):
+            core.normalize_stabilize_settings(bad)
+
+    plain = parse_mask_data({"frames": {"0": {"events": []}}}, 1)
+    assert "stabilize" not in plain
+    assert "stabilize" not in json.loads(canonical_mask_data(plain, 1))
+
+    with_stab = parse_mask_data(
+        {"frames": {"0": {"events": []}}, "stabilize": {"strength": 4, "mode": "envelope"}},
+        1,
+    )
+    assert with_stab["stabilize"] == {"strength": 4, "mode": "envelope"}
+    assert json.loads(canonical_mask_data(with_stab, 1))["stabilize"] == {
+        "strength": 4,
+        "mode": "envelope",
+    }
+
+
+def test_stabilize_mask_sequence_passthrough_smooth_envelope_and_numpy_fallback(monkeypatch):
+    import ths_universal_inpaint.mask_core as core
+
+    # 7-frame 64x64 sequence with a sudden 1-frame dropout dip on frame 3
+    seq = np.zeros((7, 64, 64), dtype=np.float32)
+    seq[:, 16:48, 16:48] = 1.0
+    seq[3, :, :] = 0.0
+    seq[3, 28:36, 28:36] = 1.0
+
+    # 1) strength == 0 -> strict passthrough
+    out0, stats0 = core.stabilize_mask_sequence(seq, strength=0, mode="smooth")
+    np.testing.assert_array_equal(out0, seq)
+    assert stats0["before"] == stats0["after"]
+    assert stats0["before"]["max_jump_pct"] > 50.0
+
+    # 2) T < 2 -> strict passthrough even when strength > 0
+    single = seq[:1].copy()
+    out_single, stats_single = core.stabilize_mask_sequence(single, strength=4, mode="envelope")
+    np.testing.assert_array_equal(out_single, single)
+    assert stats_single["before"] == {"mean_jump_pct": 0.0, "max_jump_pct": 0.0}
+    assert stats_single["after"] == stats_single["before"]
+
+    # 3) smooth mode suppresses 1-frame dropout & cuts jump metrics sharply
+    out_smooth, stats_smooth = core.stabilize_mask_sequence(seq, strength=3, mode="smooth", feather_px=4.0)
+    assert out_smooth.shape == seq.shape
+    assert float(out_smooth[3, 20, 20]) > 0.8
+    assert stats_smooth["after"]["max_jump_pct"] < stats_smooth["before"]["max_jump_pct"] * 0.25
+    assert stats_smooth["after"]["mean_jump_pct"] < stats_smooth["before"]["mean_jump_pct"] * 0.35
+    # Soft edge preserved due to feather_px=4.0
+    assert 0.0 < float(out_smooth[0, 16, 32]) < 1.0 or 0.0 < float(out_smooth[0, 15, 32]) < 1.0
+
+    # 4) envelope mode prevents foreground dip and keeps union coverage
+    out_env, stats_env = core.stabilize_mask_sequence(seq, strength=3, mode="envelope", feather_px=0.0)
+    assert float(out_env[3, 18, 18]) > 0.9
+    assert stats_env["after"]["max_jump_pct"] < stats_env["before"]["max_jump_pct"] * 0.25
+
+    # 5) High-res (>512px) downscale + bilinear upscale round-trip
+    hires = np.zeros((3, 600, 700), dtype=np.float32)
+    hires[:, 150:450, 200:500] = 1.0
+    hires[1, 150:450, 480:500] = 0.0
+    out_hi, _ = core.stabilize_mask_sequence(hires, strength=2, mode="smooth")
+    assert out_hi.shape == hires.shape
+    assert 0.0 <= float(out_hi.min()) <= float(out_hi.max()) <= 1.0
+    assert float(out_hi[1, 300, 490]) > 0.5
+
+    # 6) Pure-NumPy fallback (scipy disabled) produces identical/matching results
+    monkeypatch.setattr(core, "_scipy_median_filter", None)
+    monkeypatch.setattr(core, "_scipy_maximum_filter1d", None)
+    monkeypatch.setattr(core, "_scipy_gaussian_filter1d", None)
+    out_np_smooth, _ = core.stabilize_mask_sequence(seq, strength=3, mode="smooth", feather_px=4.0)
+    out_np_env, _ = core.stabilize_mask_sequence(seq, strength=3, mode="envelope", feather_px=0.0)
+    np.testing.assert_allclose(out_np_smooth, out_smooth, atol=1e-4)
+    np.testing.assert_allclose(out_np_env, out_env, atol=1e-4)
+
+
+def test_build_mask_sequence_applies_stabilize_without_mutating_raw_mask_or_edit_bases():
+    import ths_universal_inpaint.mask_core as core
+
+    images = _clip(frames=5, height=48, width=48)
+    doc = {
+        "frames": {
+            "0": {"events": [{"type": "rect", "mode": "add", "x": 0.2, "y": 0.2, "w": 0.6, "h": 0.6}]},
+            "2": {"events": [{"type": "rect", "mode": "add", "x": 0.45, "y": 0.45, "w": 0.1, "h": 0.1}]},
+            "3": {"events": [{"type": "rect", "mode": "add", "x": 0.2, "y": 0.2, "w": 0.6, "h": 0.6}]},
+        },
+        "stabilize": {"strength": 3, "mode": "smooth"},
+    }
+    mask, parsed, _anchors, edit_bases, raw_mask, stab_meta = build_mask_sequence(
+        images,
+        doc,
+        tracking_mode="keyframes",
+        grow=0,
+        feather=0,
+        return_edit_bases=True,
+        return_raw_mask=True,
+        return_stabilize_meta=True,
+    )
+    assert parsed["stabilize"] == {"strength": 3, "mode": "smooth"}
+    assert stab_meta["applied"] is True
+    assert stab_meta["stats"]["after"]["max_jump_pct"] < stab_meta["stats"]["before"]["max_jump_pct"]
+    # Stabilized mask recovers frame 2's dropped area, while raw_mask retains original frame 2 dip.
+    assert float(mask[2, 12, 12]) > 0.8
+    assert float(raw_mask[2, 12, 12]) == 0.0
+    assert float(edit_bases[2].max()) == 0.0
+
+
+
 

@@ -1154,3 +1154,56 @@ def test_node_sam3_one_click_execution_with_manual_edits_stale_seed_and_multilay
     assert ml_saved["layers"][1]["sam3"]["action"] == "track" and ml_saved["layers"][1]["sam3"]["seed_token"] != "stale-l2"
     assert ml_saved["layers"][2]["sam3"]["action"] == "frame"
 
+
+def test_node_stabilize_updates_tensors_crop_info_lazy_pngs_and_meta_without_breaking_raw_masks(tmp_path, monkeypatch):
+    from PIL import Image
+
+    monkeypatch.setitem(sys.modules, "folder_paths", types.SimpleNamespace(get_temp_directory=lambda: str(tmp_path)))
+    monkeypatch.setattr(mask_nodes, "_torch_tensor", lambda array: np.asarray(array, dtype=np.float32))
+    monkeypatch.setattr(mask_nodes, "_preview_tensor", lambda x, m: np.asarray(m, dtype=np.float32))
+
+    source = np.zeros((5, 64, 64, 3), dtype=np.float32)
+    base_doc = {
+        "crop": {"mode": "auto", "margin": 4},
+        "frames": {
+            "0": {"events": [{"type": "rect", "mode": "add", "x": 0.2, "y": 0.2, "w": 0.5, "h": 0.5}]},
+            "2": {"events": [{"type": "rect", "mode": "add", "x": 0.4, "y": 0.4, "w": 0.1, "h": 0.1}]},
+            "3": {"events": [{"type": "rect", "mode": "add", "x": 0.2, "y": 0.2, "w": 0.5, "h": 0.5}]},
+        },
+    }
+
+    # 1) strength=0 -> passthrough & omitted from mask_postprocess
+    off_doc = {**base_doc, "stabilize": {"strength": 0, "mode": "smooth"}}
+    res_off = THSUniversalMaskEditor().run(source, off_doc, tracking_mode="keyframes", grow=0, feather=0)
+    mask_off = res_off["result"][0]
+    meta_off = res_off["ui"]["universal_mask_meta"][0]
+    assert float(mask_off[2, 16, 16]) == 0.0
+    assert meta_off["mask_postprocess"] == {"grow": 0, "feather": 0}
+    assert meta_off["stabilize"]["applied"] is False
+    assert meta_off["stabilize"]["stats"]["before"] == meta_off["stabilize"]["stats"]["after"]
+
+    # 2) strength=3, mode=envelope -> MASK, cropped_mask, crop_info, and /view PNGs reflect stabilized mask
+    on_doc = {**base_doc, "stabilize": {"strength": 3, "mode": "envelope"}}
+    res_on = THSUniversalMaskEditor().run(source, on_doc, tracking_mode="keyframes", grow=0, feather=0)
+    mask_on, _prev, _cimg, cropped_mask, crop_info_raw, _orig = res_on["result"]
+    meta_on = res_on["ui"]["universal_mask_meta"][0]
+    crop_info = json.loads(crop_info_raw)
+
+    assert float(mask_on[2, 16, 16]) > 0.9, "envelope stabilization fills frame 2 dropout"
+    assert float(cropped_mask[2].max()) > 0.9
+    assert cropped_mask.shape[1:] == (crop_info["box"][3] - crop_info["box"][1], crop_info["box"][2] - crop_info["box"][0])
+    assert meta_on["mask_postprocess"]["stabilize"] == {"strength": 3, "mode": "envelope"}
+    assert meta_on["stabilize"]["applied"] is True
+    assert meta_on["stabilize"]["stats"]["after"]["max_jump_pct"] < meta_on["stabilize"]["stats"]["before"]["max_jump_pct"]
+
+    frame2_desc = res_on["ui"]["universal_mask_frames"][2]
+    mask_png = tmp_path / frame2_desc["mask"]["subfolder"] / frame2_desc["mask"]["filename"]
+    raw_png = tmp_path / frame2_desc["raw_mask"]["subfolder"] / frame2_desc["raw_mask"]["filename"]
+    eb_png = tmp_path / frame2_desc["edit_base"]["subfolder"] / frame2_desc["edit_base"]["filename"]
+    mask_px = np.asarray(Image.open(mask_png))
+    raw_px = np.asarray(Image.open(raw_png))
+    eb_px = np.asarray(Image.open(eb_png))
+    assert int(mask_px[16, 16]) > 200, "lazy /view PNG reflects stabilized mask on frame 2"
+    assert int(raw_px[16, 16]) == 0, "raw_mask PNG stays un-stabilized for non-destructive edits"
+    assert int(eb_px[16, 16]) == 0, "edit_base PNG stays un-stabilized on anchor frame 2"
+

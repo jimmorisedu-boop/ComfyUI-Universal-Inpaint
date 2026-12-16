@@ -2,10 +2,13 @@
 import { createCropControls } from "./crop_window.js";
 import {
     CONTOUR_DEFAULTS,
+    STABILIZE_DEFAULTS,
     contourSettingsEqual,
     createMaskPostprocessor,
     effectiveCropExtent,
     normalizeContourSettings,
+    normalizeStabilizeSettings,
+    stabilizeSettingsEqual,
 } from "./mask_postprocess.js";
 import { previewPrompt } from "./preview_prompt.js";
 import {
@@ -870,6 +873,22 @@ function addStyles(root, instanceKey = "editor") {
       .ths-mask-editor .ths-mask-contour-sides { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
       .ths-mask-editor .ths-mask-contour-sides .ths-mask-contour-side { min-height: 24px; min-block-size: 24px; padding: 2px 4px; font-size: 11px; line-height: 1.2; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; }
       .ths-mask-editor .ths-mask-contour-sides .ths-mask-contour-side[aria-pressed="true"] { background: color-mix(in oklab, ${COLORS.mask} 18%, ${COLORS.panel2}); border-color: color-mix(in oklab, ${COLORS.mask} 60%, transparent); color: ${COLORS.mask}; }
+      .ths-mask-editor .ths-mask-stabilize { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid color-mix(in oklab, ${COLORS.borderSoft} 60%, transparent); }
+      .ths-mask-editor .ths-mask-stab-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 500; color: ${COLORS.text}; }
+      .ths-mask-editor .ths-mask-stab-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1.4; border: 1px solid color-mix(in oklab, ${COLORS.border} 65%, transparent); background: ${COLORS.panel2}; color: ${COLORS.muted}; white-space: nowrap; }
+      .ths-mask-editor .ths-mask-stab-badge[data-active="true"] { background: color-mix(in oklab, ${COLORS.mask} 18%, ${COLORS.panel2}); border-color: color-mix(in oklab, ${COLORS.mask} 60%, transparent); color: ${COLORS.mask}; }
+      .ths-mask-editor .ths-mask-stab-slider-row { display: grid; grid-template-columns: minmax(0, 1fr) 22px; align-items: center; gap: 8px; }
+      .ths-mask-editor .ths-mask-stab-slider-row input[type="range"] { width: 100%; min-width: 0; }
+      .ths-mask-editor .ths-mask-stab-val { text-align: right; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: ${COLORS.text}; }
+      .ths-mask-editor .ths-mask-stab-controls { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+      .ths-mask-editor .ths-mask-stab-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; flex: 1 1 auto; min-width: 0; }
+      .ths-mask-editor .ths-mask-stab-modes .ths-mask-stab-mode { min-height: 26px; min-block-size: 26px; padding: 2px 6px; font-size: 11px; line-height: 1.2; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; }
+      .ths-mask-editor .ths-mask-stab-modes .ths-mask-stab-mode[aria-pressed="true"] { background: color-mix(in oklab, ${COLORS.mask} 18%, ${COLORS.panel2}); border-color: color-mix(in oklab, ${COLORS.mask} 60%, transparent); color: ${COLORS.mask}; }
+      .ths-mask-editor .ths-mask-stab-apply { min-height: 26px; min-block-size: 26px; padding: 3px 9px; font-size: 11px; line-height: 1.2; border-radius: 5px; flex: none; }
+      .ths-mask-editor .ths-mask-stab-status { font-size: 11px; line-height: 1.3; color: ${COLORS.muted}; }
+      .ths-mask-editor .ths-mask-tool-divider { padding-top: 8px; margin-top: 2px; border-top: 1px solid color-mix(in oklab, ${COLORS.borderSoft} 60%, transparent); font-size: 11px; font-weight: 600; letter-spacing: 0.01em; color: ${COLORS.muted}; }
+      .ths-mask-editor .ths-mask-refine-btn { width: 100%; font-size: 12px; padding: 6px 10px; min-height: 32px; min-block-size: 32px; white-space: normal; text-align: center; }
+      .ths-mask-editor .ths-mask-refine-hint { font-size: 11px; line-height: 1.3; color: ${COLORS.muted}; }
       .ths-mask-editor .ths-tip-wrap { display: block; width: 100%; }
       .ths-mask-editor .ths-tip-wrap > button:disabled { pointer-events: none; }
       .ths-mask-editor .ths-mask-actions { display: flex; flex-direction: column; gap: 8px; }
@@ -1197,10 +1216,11 @@ export function createUniversalMaskEditor(node, options = {}) {
     const settingsRow = createElement("div", { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "7px", padding: "4px 0 2px" });
     const brushInput = document.createElement("input"); brushInput.type = "range"; brushInput.min = ".002"; brushInput.max = ".2"; brushInput.step = ".001"; brushInput.value = ".035"; brushInput.style.width = "92px";
     brushInput.setAttribute("aria-label", "Размер кисти");
-    assignTooltipMetadata(brushInput, "Диаметр кисти и ластика относительно короткой стороны кадра");
+    assignTooltipMetadata(brushInput, "Диаметр инструментов Кисть и Ластик (на панели слева) относительно короткой стороны кадра");
     syncSliderMetrics(brushInput, "3.5%");
     const brushReadout = createElement("span", { minWidth: "46px", textAlign: "right", color: COLORS.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums" }); brushReadout.textContent = "3.5%";
-    const brushLabel = labelControl("Размер", brushInput, brushReadout);
+    const brushLabel = labelControl("Размер кисти", brushInput, brushReadout);
+    assignTooltipMetadata(brushLabel, "Диаметр инструментов Кисть и Ластик (на панели слева) относительно короткой стороны кадра");
     settingsRow.append(brushLabel);
     const modeSelect = document.createElement("select");
     let sam3ModeOption = null;
@@ -1303,9 +1323,62 @@ export function createUniversalMaskEditor(node, options = {}) {
     contourControls.append(contourWidthRow, contourSideRow);
     contourBlock.append(contourSwitchRow, contourControls);
     maskSettingsGroup.append(contourBlock);
+
+    const stabilizeBlock = createElement("div", {}, "ths-mask-stabilize");
+    const stabilizeHead = createElement("div", {}, "ths-mask-stab-head");
+    const stabilizeTitle = document.createElement("span");
+    stabilizeTitle.textContent = "Гашение скачков";
+    const stabilizeBadge = createElement("span", {}, "ths-mask-stab-badge");
+    stabilizeBadge.setAttribute("data-active", "false");
+    stabilizeBadge.textContent = "Выкл";
+    stabilizeHead.append(stabilizeTitle, stabilizeBadge);
+
+    const stabilizeSliderRow = createElement("div", {}, "ths-mask-stab-slider-row");
+    const stabilizeRange = document.createElement("input");
+    stabilizeRange.type = "range";
+    stabilizeRange.min = "0";
+    stabilizeRange.max = "5";
+    stabilizeRange.step = "1";
+    stabilizeRange.value = String(STABILIZE_DEFAULTS.strength);
+    stabilizeRange.setAttribute("aria-label", "Сила гашения скачков маски");
+    assignTooltipMetadata(stabilizeRange, "Временная стабилизация скачков края маски (2D-SDF), 0–5. 0 = выкл.");
+    syncSliderMetrics(stabilizeRange, "Выкл");
+    const stabilizeVal = createElement("span", {}, "ths-mask-stab-val");
+    stabilizeVal.textContent = String(STABILIZE_DEFAULTS.strength);
+    stabilizeSliderRow.append(stabilizeRange, stabilizeVal);
+
+    const stabilizeControls = createElement("div", {}, "ths-mask-stab-controls");
+    const stabilizeModes = createElement("div", {}, "ths-mask-stab-modes");
+    stabilizeModes.setAttribute("role", "group");
+    stabilizeModes.setAttribute("aria-label", "Режим гашения скачков");
+    const stabilizeSmoothBtn = button("Сгладить");
+    stabilizeSmoothBtn.className = `${stabilizeSmoothBtn.className || ""} ths-mask-stab-mode`.trim();
+    stabilizeSmoothBtn.setAttribute("data-stab-mode", "smooth");
+    stabilizeSmoothBtn.setAttribute("aria-pressed", "true");
+    assignTooltipMetadata(stabilizeSmoothBtn, "Медианный + плавный временной фильтр убирает одиночные выбросы и дрожание края.");
+    const stabilizeEnvelopeBtn = button("Без провалов");
+    stabilizeEnvelopeBtn.className = `${stabilizeEnvelopeBtn.className || ""} ths-mask-stab-mode`.trim();
+    stabilizeEnvelopeBtn.setAttribute("data-stab-mode", "envelope");
+    stabilizeEnvelopeBtn.setAttribute("aria-pressed", "false");
+    assignTooltipMetadata(stabilizeEnvelopeBtn, "Временная огибающая удерживает максимум маски между кадрами, не давая ей проваливаться.");
+    stabilizeModes.append(stabilizeSmoothBtn, stabilizeEnvelopeBtn);
+
+    const stabilizeApplyBtn = button("Применить");
+    stabilizeApplyBtn.className = `${stabilizeApplyBtn.className || ""} ths-mask-stab-apply`.trim();
+    stabilizeApplyBtn.disabled = true;
+    assignTooltipMetadata(stabilizeApplyBtn, "Пересчитать и сразу обновить основной предпросмотр с текущим гашением скачков.");
+    stabilizeControls.append(stabilizeModes, stabilizeApplyBtn);
+
+    const stabilizeStatus = createElement("div", {}, "ths-mask-stab-status");
+    stabilizeStatus.setAttribute("aria-live", "polite");
+    stabilizeStatus.textContent = "0 = выкл · сразу обновляет основной предпросмотр.";
+
+    stabilizeBlock.append(stabilizeHead, stabilizeSliderRow, stabilizeControls, stabilizeStatus);
+    maskSettingsGroup.append(stabilizeBlock);
     viewRow.append(maskSettingsGroup);
-    const refine = button("Выделять объект");
-    assignTooltipMetadata(refine, "Прямоугольник вокруг объекта должен захватить объект и немного окружающего фона; после расчёта уточните кистью или ластиком.");
+    const refine = button("Рамка: обычная область (Выкл)");
+    refine.className = `${refine.className || ""} ths-mask-refine-btn`.trim();
+    assignTooltipMetadata(refine, "Относится к инструменту «Прямоугольник» на панели слева.");
     refine.setAttribute("aria-pressed", "false");
     settingsRow.append(refine);
     const refineMethod = document.createElement("select");
@@ -1473,7 +1546,12 @@ export function createUniversalMaskEditor(node, options = {}) {
     objectControls.append(objectLabel);
     selectionPanel.append(layersContainer, layersAddRow, modeLabel, modeHint, objectControls);
     const edgesPanel = section("2. Настройки маски");
-    edgesPanel.append(maskSettingsGroup, brushLabel, refine, refineMethodLabel, penEraseToggle);
+    const toolDivider = createElement("div", {}, "ths-mask-tool-divider");
+    toolDivider.setAttribute("role", "separator");
+    toolDivider.textContent = "Инструмент: кисть и рамка";
+    const refineHint = createElement("div", {}, "ths-mask-refine-hint");
+    refineHint.textContent = "«Размер кисти» и «Рамка» относятся к инструментам рисования слева.";
+    edgesPanel.append(maskSettingsGroup, toolDivider, brushLabel, refine, refineHint, refineMethodLabel, penEraseToggle);
     const trackingPanel = section("3. Диапазон трекинга");
     trackingPanel.append(directionLabel, rangeRow);
     timelineLine.append(fpsReadout);
@@ -1888,6 +1966,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             descriptors: state.frameItems.size, previews: state.previews.size, imagesPending: state.imagePending.size,
             tracking: safeMode(node, documentState), grow: number(widgetValue(node, "grow", 0)), feather: number(widgetValue(node, "feather", 0)),
             contour: snapshotMaskSettings().contour,
+            stabilize: snapshotMaskSettings().stabilize,
             range: [number(widgetValue(node, "start_frame", 0)), number(widgetValue(node, "end_frame", -1), -1)],
             sam3: { frameReady: Boolean(state.sam3.frameReady), trackReady: Boolean(state.sam3.trackReady), frame: state.sam3.frame, direction: state.sam3.direction, computedFrames: state.sam3.computedFrames.length, error: Boolean(state.sam3.error) },
             queueDisabled: Boolean(queue.disabled), previewDisabled: Boolean(prepare.disabled), frameDisabled: Boolean(calculateFrame.disabled), trackDisabled: Boolean(trackVideo.disabled),
@@ -2065,6 +2144,7 @@ export function createUniversalMaskEditor(node, options = {}) {
 
     function requestLabel(pending) {
         if (pending === state.pendingQueue) return "Запуск графа";
+        if (pending.stabilizeRequest || pending.kind === "stabilize") return "Стабилизация маски";
         if (pending.sam3Action === "frame") return "Расчёт кадра SAM3";
         if (pending.sam3Action === "track") return "Трекинг SAM3";
         if (pending.kind === "refinement") return "Уточнение маски";
@@ -2128,6 +2208,15 @@ export function createUniversalMaskEditor(node, options = {}) {
         const widthTip = `Ширина канта, 1–256 пикселей. ${hint}`;
         setTooltip(contourWidthInput, widthTip);
         setTooltip(contourWidthRange, widthTip);
+        const brushTip = "Диаметр инструментов Кисть и Ластик (на панели слева) относительно короткой стороны кадра";
+        setTooltip(brushInput, brushTip);
+        setTooltip(brushLabel, brushTip);
+        setTooltip(stabilizeRange, sam3
+            ? "Временная стабилизация скачков маски (2D-SDF), 0–5. 0 = выкл. Для обновления трека SAM3 нажмите «Применить»."
+            : "Временная стабилизация скачков маски (2D-SDF), 0–5. 0 = выкл · сразу обновляет предпросмотр.");
+        setTooltip(stabilizeSmoothBtn, "Медианный + плавный временной фильтр убирает одиночные выбросы и дрожание края.");
+        setTooltip(stabilizeEnvelopeBtn, "Временная огибающая удерживает максимум маски между кадрами, не давая ей проваливаться.");
+        setTooltip(stabilizeApplyBtn, "Пересчитать и сразу обновить основной предпросмотр с текущим гашением скачков.");
     }
 
     function currentLayers() {
@@ -2828,9 +2917,13 @@ export function createUniversalMaskEditor(node, options = {}) {
         };
     }
 
+    function readStabilizeSettings() {
+        return normalizeStabilizeSettings(documentState.stabilize);
+    }
+
     function snapshotMaskSettings() {
         const base = Object.fromEntries(Object.entries(maskSettingsDefaults).map(([name, fallback]) => [name, clamp(Math.round(number(widgetValue(node, name, fallback), fallback)), 0, 256)]));
-        return { ...base, contour: readContourSettings() };
+        return { ...base, contour: readContourSettings(), stabilize: readStabilizeSettings() };
     }
 
     function syncMaskSettingsInputs({ skipInput = null } = {}) {
@@ -2864,12 +2957,64 @@ export function createUniversalMaskEditor(node, options = {}) {
             btn.setAttribute("aria-pressed", String(contour.side === sideValue));
             btn.disabled = contourBusy || !contour.enabled;
         }
+        const stab = values.stabilize;
+        const stabBusy = Boolean(state.pendingPreview || state.pendingQueue || state.refinementBusy || state.mismatchBlocked);
+        stabilizeRange.value = String(stab.strength);
+        stabilizeRange.disabled = stabBusy;
+        syncSliderMetrics(stabilizeRange, stab.strength > 0 ? String(stab.strength) : "Выкл");
+        stabilizeVal.textContent = String(stab.strength);
+        stabilizeSmoothBtn.setAttribute("aria-pressed", String(stab.mode === "smooth"));
+        stabilizeSmoothBtn.disabled = stabBusy;
+        stabilizeEnvelopeBtn.setAttribute("aria-pressed", String(stab.mode === "envelope"));
+        stabilizeEnvelopeBtn.disabled = stabBusy;
+        if (stab.strength > 0) {
+            stabilizeBadge.textContent = `${stab.mode === "envelope" ? "Без провалов" : "Сглаж."} · ${stab.strength}`;
+            stabilizeBadge.setAttribute("data-active", "true");
+        } else {
+            stabilizeBadge.textContent = "Выкл";
+            stabilizeBadge.setAttribute("data-active", "false");
+        }
+        const hasAnyMaskWork = sam3Mode()
+            ? (sam3TrackReady() || sam3FrameReady() || Boolean(state.metadata?.has_mask))
+            : (Boolean(state.metadata?.has_mask)
+                || Object.keys(documentState.frames || {}).some((key) => parseEvents(documentState.frames[key]).length > 0)
+                || hasOtherEnabledLayers());
+        const serverStabMeta = state.metadata?.stabilize;
+        const serverStabApplied = Boolean(serverStabMeta?.applied);
+        const serverStabNorm = normalizeStabilizeSettings(serverStabMeta || state.serverMaskSettings?.stabilize);
+        const stabDirty = Boolean(
+            state.metadata?.has_mask
+            && (!sam3Mode() || sam3TrackReady() || serverStabApplied)
+            && !stabilizeSettingsEqual(stab, serverStabNorm)
+        );
+        const canClickApply = !stabBusy && hasAnyMaskWork && (stab.strength > 0 || stabDirty);
+        const isStabPending = Boolean(state.pendingPreview && (state.pendingPreview.kind === "stabilize" || state.pendingPreview.stabilizeRequest));
+        stabilizeApplyBtn.disabled = !canClickApply;
+        stabilizeApplyBtn.textContent = isStabPending ? "Считаем…" : "Применить";
+        if (isStabPending) {
+            stabilizeStatus.textContent = stab.strength > 0
+                ? `Стабилизируем маску (${stab.mode === "envelope" ? "Без провалов" : "Сгладить"}, сила ${stab.strength})…`
+                : "Возвращаем исходную незаглаженную маску…";
+        } else if (stabDirty) {
+            stabilizeStatus.textContent = "Изменено — нажмите «Применить» (или отпустите ползунок).";
+        } else if (serverStabApplied && serverStabNorm.strength > 0 && serverStabMeta?.stats?.before && serverStabMeta?.stats?.after) {
+            const beforeSt = serverStabMeta.stats.before;
+            const afterSt = serverStabMeta.stats.after;
+            const elapsedPart = Number.isFinite(Number(serverStabMeta.elapsed_sec)) ? ` · ${serverStabMeta.elapsed_sec}с` : "";
+            stabilizeStatus.textContent = `Скачки: ${beforeSt.max_jump_pct}% → ${afterSt.max_jump_pct}% (ср. ${beforeSt.mean_jump_pct}% → ${afterSt.mean_jump_pct}%)${elapsedPart}`;
+        } else if (stab.strength > 0) {
+            stabilizeStatus.textContent = sam3Mode() && !sam3TrackReady()
+                ? "Применится автоматически при трекинге видео."
+                : "Применится автоматически при расчёте маски.";
+        } else {
+            stabilizeStatus.textContent = "0 = выкл · сразу обновляет основной предпросмотр.";
+        }
     }
 
     function maskGeometrySnapshot(doc) {
         if (!doc || typeof doc !== "object") return "";
         try {
-            const { crop: _ignoredCrop, contour: _ignoredContour, ...maskOnly } = doc;
+            const { crop: _ignoredCrop, contour: _ignoredContour, stabilize: _ignoredStabilize, ...maskOnly } = doc;
             return JSON.stringify(maskOnly);
         } catch (_) { return ""; }
     }
@@ -2912,6 +3057,8 @@ export function createUniversalMaskEditor(node, options = {}) {
             else delete documentState.crop;
             if (entry.document.contour && typeof entry.document.contour === "object") documentState.contour = clone(entry.document.contour);
             else delete documentState.contour;
+            if (entry.document.stabilize && typeof entry.document.stabilize === "object") documentState.stabilize = clone(entry.document.stabilize);
+            else delete documentState.stabilize;
         }
         for (const [name, value] of Object.entries(entry.settings || {})) {
             if (Object.prototype.hasOwnProperty.call(maskSettingsDefaults, name)) setWidget(node, name, value);
@@ -3040,6 +3187,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         delete documentState.keyframes; delete documentState.keys; documentState.tracking_mode = payload.tracking_mode;
         if (documentState.crop && typeof documentState.crop === "object") payload.crop = clone(documentState.crop);
         if (documentState.contour && typeof documentState.contour === "object") payload.contour = normalizeContourSettings(documentState.contour);
+        if (documentState.stabilize && typeof documentState.stabilize === "object") payload.stabilize = normalizeStabilizeSettings(documentState.stabilize);
         if (payload.sam3) documentState.sam3 = clone(payload.sam3); else delete documentState.sam3;
         syncActiveLayerToList(documentState, {
             mode: payload.tracking_mode,
@@ -4341,6 +4489,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                 grow: clamp(Math.round(number(rawMeta.mask_postprocess.grow, 0)), 0, 256),
                 feather: clamp(Math.round(number(rawMeta.mask_postprocess.feather, 0)), 0, 256),
                 contour: normalizeContourSettings(rawMeta.mask_postprocess.contour),
+                stabilize: normalizeStabilizeSettings(rawMeta.stabilize || rawMeta.mask_postprocess.stabilize),
             }
             : snapshotMaskSettings();
         maskPostprocessor.invalidate();
@@ -5019,13 +5168,17 @@ export function createUniversalMaskEditor(node, options = {}) {
     function updateRefineControls() {
         const modeIsSam3 = sam3Mode();
         refineMethod.value = state.refineMethod;
-        refine.textContent = "Выделять объект";
+        const wanted = state.grabcut ? "Рамка: выделять объект (Вкл)" : "Рамка: обычная область (Выкл)";
+        refine.textContent = wanted;
+        refine.setAttribute("aria-label", wanted);
         refine.setAttribute("aria-pressed", String(state.grabcut));
         setTooltip(refine, modeIsSam3 ? (state.grabcut
-            ? "SAM3: прямоугольник задаёт объект для выделения. Нажмите, чтобы переключить на обычный геометрический прямоугольник."
-            : "Выключено: прямоугольник рисует обычную геометрическую область поверх маски SAM3.") : state.grabcut
-            ? state.refineMethod === "sam3" ? "SAM3: обведите объект близко к границам и нажмите «Рассчитать маску»." : "GrabCut: обведите объект с небольшим запасом фона и нажмите «Рассчитать маску»."
-            : "Выключено: прямоугольник станет обычной прямоугольной маской.");
+            ? "SAM3 (инструмент Прямоугольник слева): рамка задаёт объект для выделения. Нажмите, чтобы переключить на обычный геометрический прямоугольник."
+            : "Выключено (инструмент Прямоугольник слева): рисует обычную геометрическую область поверх маски SAM3.") : state.grabcut
+            ? state.refineMethod === "sam3"
+                ? "SAM3 (инструмент Прямоугольник слева): обведите объект близко к границам и нажмите «Рассчитать маску»."
+                : "GrabCut (инструмент Прямоугольник слева): обведите объект с небольшим запасом фона и нажмите «Рассчитать маску»."
+            : "Выключено (инструмент Прямоугольник слева): прямоугольник станет обычной прямоугольной маской.");
         refine.style.display = "inline-flex";
         refineMethodLabel.style.display = modeIsSam3 ? "none" : "inline-flex";
         penEraseToggle.style.display = state.mode === "pen" ? "inline-flex" : "none";
@@ -5257,6 +5410,93 @@ export function createUniversalMaskEditor(node, options = {}) {
             commitContourChange(next, `Сторона канта: ${contourSideLabel(sideValue)}`, `Сторона канта: ${contourSideLabel(sideValue)} — предпросмотр обновлён.`);
         });
     }
+    const applyStabilizeChange = (nextStabilize, { trigger = false, label = "Гашение скачков" } = {}) => {
+        if (state.mismatchBlocked) {
+            syncMaskSettingsInputs();
+            setStatus("Источник не совпадает с сохранённой маской. Настройки заблокированы до восстановления.", "warn");
+            return;
+        }
+        if (state.pendingPreview || state.pendingQueue || state.refinementBusy) return;
+        const normalized = normalizeStabilizeSettings(nextStabilize);
+        const committedRaw = state.history[state.historyIndex]?.document?.stabilize;
+        const committedNorm = normalizeStabilizeSettings(committedRaw);
+        const changed = normalized.strength !== committedNorm.strength || normalized.mode !== committedNorm.mode;
+        const wasStale = state.previewStale;
+        const wasClean = !wasStale && (!state.previewSignature || state.previewSignature === documentSignature());
+        const wasSam3 = { ...state.sam3 };
+        documentState.stabilize = normalized;
+        syncMaskSettingsInputs();
+        if (changed) {
+            pushHistory(label);
+            commit({ markDirty: true });
+            if (wasClean) {
+                state.previewStale = false;
+                state.previewSignature = documentSignature();
+            } else {
+                state.previewStale = wasStale;
+            }
+            state.sam3 = wasSam3;
+            updateDirtyIndicator();
+            updateActionAvailability();
+            updateReadouts();
+        } else {
+            commit({ markDirty: false });
+        }
+        if (trigger) {
+            if (sam3Mode()) {
+                if (sam3TrackReady() || sam3FrameReady()) requestSam3("track", { stabilize: true });
+            } else {
+                requestPreview("stabilize", null, { stabilize: true });
+            }
+            return;
+        }
+        const modeTitle = normalized.mode === "envelope" ? "Без провалов" : "Сгладить";
+        setStatus(
+            normalized.strength > 0
+                ? `Гашение скачков: ${normalized.strength} (${modeTitle}) — примените для обновления предпросмотра.`
+                : "Гашение скачков выключено (0).",
+            wasStale ? "dirty" : "ready",
+        );
+    };
+    stabilizeRange.addEventListener("input", () => {
+        if (state.mismatchBlocked || stabilizeRange.disabled) return;
+        const current = readStabilizeSettings();
+        const strength = clamp(Math.round(number(stabilizeRange.value, 0)), 0, 5);
+        documentState.stabilize = { ...current, strength };
+        syncMaskSettingsInputs({ skipInput: stabilizeRange });
+    });
+    stabilizeRange.addEventListener("change", () => {
+        if (state.mismatchBlocked || stabilizeRange.disabled) return;
+        const current = readStabilizeSettings();
+        const strength = clamp(Math.round(number(stabilizeRange.value, current.strength)), 0, 5);
+        const next = { ...current, strength };
+        const canAuto = Boolean(app?.graphToPrompt && queueApi?.queuePrompt)
+            && !state.previewStale
+            && Boolean(state.metadata?.has_mask)
+            && (!sam3Mode() || sam3TrackReady());
+        applyStabilizeChange(next, { trigger: canAuto, label: `Гашение скачков: ${strength}` });
+    });
+    for (const [modeValue, modeBtn] of [["smooth", stabilizeSmoothBtn], ["envelope", stabilizeEnvelopeBtn]]) {
+        modeBtn.addEventListener("click", () => {
+            if (state.mismatchBlocked || modeBtn.disabled) return;
+            const current = readStabilizeSettings();
+            const next = { ...current, mode: modeValue };
+            const canAuto = Boolean(app?.graphToPrompt && queueApi?.queuePrompt)
+                && next.strength > 0
+                && !state.previewStale
+                && Boolean(state.metadata?.has_mask)
+                && (!sam3Mode() || sam3TrackReady());
+            applyStabilizeChange(next, {
+                trigger: canAuto,
+                label: `Режим гашения: ${modeValue === "envelope" ? "Без провалов" : "Сгладить"}`,
+            });
+        });
+    }
+    stabilizeApplyBtn.addEventListener("click", () => {
+        if (state.mismatchBlocked || stabilizeApplyBtn.disabled) return;
+        const current = readStabilizeSettings();
+        applyStabilizeChange(current, { trigger: true, label: `Гашение скачков: ${current.strength}` });
+    });
     slider.addEventListener("input", () => setFrame(slider.value));
     direct.addEventListener("change", () => setFrame(number(direct.value, 1) - 1));
     direct.addEventListener("keydown", (event) => {
@@ -5443,7 +5683,7 @@ export function createUniversalMaskEditor(node, options = {}) {
             // SAM3 frame/track failures are request-scoped.  Keep the normal
             // refinement error gate for GrabCut/preview, but let Track retry
             // after a transient SAM3 failure without hiding the valid frame.
-            state.refinementError = sam3Action ? "" : refinementMessage(message);
+            state.refinementError = (sam3Action || pending.kind === "stabilize") ? "" : refinementMessage(message);
             state.previewStale = true;
             state.metadata = { ...state.metadata, execution_error: message, execution_interrupted: eventType === "execution_interrupted" };
             if (sam3Action) {
@@ -5468,7 +5708,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         updateActionAvailability();
         return true;
     }
-    async function requestPreview(kind = "manual", sam3Action = null) {
+    async function requestPreview(kind = "manual", sam3Action = null, { stabilize = false } = {}) {
         diagnostics.record("preview.request", { kind });
         if (state.destroyed || state.pendingPreview || state.pendingQueue || (state.mismatchBlocked && kind !== "manual")) { diagnostics.record("preview.blocked", { kind }); return false; }
         stopPlayback();
@@ -5476,7 +5716,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         const seedFrame = state.sam3.frame;
         const framePatch = sam3Action === "frame" && Boolean(state.source?.fingerprint)
             && state.frameItems.has(seedFrame) && hasSam3Seed(seedFrame);
-        const pending = { revision: state.editRevision, snapshot: widgetSnapshot(node), kind, sam3Action, sam3Signature: sam3Action ? sam3ReadinessSignature() : "", sourceKey: currentSourceKey(), promptId: null, framePatch, seedFrame, submittedAt: Date.now() };
+        const pending = { revision: state.editRevision, snapshot: widgetSnapshot(node), kind, sam3Action, stabilizeRequest: Boolean(stabilize), sam3Signature: sam3Action ? sam3ReadinessSignature() : "", sourceKey: currentSourceKey(), promptId: null, framePatch, seedFrame, submittedAt: Date.now() };
         state.pendingPreview = pending;
         state.pendingRequestKind = kind;
         state.refinementBusy = kind === "refinement" || Boolean(sam3Action);
@@ -5484,7 +5724,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         setPrepareBusy(true);
         updateActionAvailability();
         if (app?.graphToPrompt && queueApi?.queuePrompt) {
-            setStatus(kind === "refinement" ? "Уточняем объект…" : sam3Action === "frame" ? "Рассчитываем выбранный кадр SAM3…" : sam3Action === "track" ? "Отслеживаем видео SAM3…" : "Подготовка кадров и обновление маски…");
+            setStatus(kind === "refinement" ? "Уточняем объект…" : stabilize || kind === "stabilize" ? "Стабилизируем маску…" : sam3Action === "frame" ? "Рассчитываем выбранный кадр SAM3…" : sam3Action === "track" ? "Отслеживаем видео SAM3…" : "Подготовка кадров и обновление маски…");
             try {
                 const prompt = await app.graphToPrompt(app.graph || app.graph?.rootGraph);
                 if (state.pendingPreview !== pending) return false;
@@ -5507,7 +5747,7 @@ export function createUniversalMaskEditor(node, options = {}) {
                 setPendingPromptId("preview", result);
                 showRequestProgress();
                 diagnostics.record("preview.queued", { kind, promptId: promptIdFromResult(result) });
-                if (!pending.startedAt) setStatus(kind === "refinement" ? "Уточнение поставлено в очередь. Остальной граф не запускается." : sam3Action === "frame" ? "Расчёт кадра поставлен в очередь. Остальной граф не запускается." : sam3Action === "track" ? "Трекинг поставлен в очередь. Остальной граф не запускается." : "Предпросмотр поставлен в очередь. Этот запрос рассчитывает только маску.");
+                if (!pending.startedAt) setStatus(kind === "refinement" ? "Уточнение поставлено в очередь. Остальной граф не запускается." : stabilize || kind === "stabilize" ? "Стабилизация маски поставлена в очередь. Остальной граф не запускается." : sam3Action === "frame" ? "Расчёт кадра поставлен в очередь. Остальной граф не запускается." : sam3Action === "track" ? "Трекинг поставлен в очередь. Остальной граф не запускается." : "Предпросмотр поставлен в очередь. Этот запрос рассчитывает только маску.");
             } catch (error) {
                 if (state.pendingPreview !== pending) return false;
                 diagnostics.record("preview.failed", { kind, message: diagnosticText(error?.message), stack: diagnosticText(error?.stack) });
@@ -5522,7 +5762,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         return true;
     }
     function requestPrepare() { requestPreview("manual"); }
-    function requestSam3(action) {
+    function requestSam3(action, { stabilize = false } = {}) {
         if (!sam3Mode() || state.destroyed || state.pendingPreview || state.pendingQueue || state.mismatchBlocked) return false;
         const seedFrame = Number.isFinite(Number(state.sam3.frame)) ? Math.max(0, Math.round(Number(state.sam3.frame))) : state.frame;
         const currentHasSeed = hasSam3Seed(state.frame);
@@ -5543,7 +5783,7 @@ export function createUniversalMaskEditor(node, options = {}) {
         documentState.sam3 = { ...(documentState.sam3 || {}), action, frame: state.sam3.frame ?? state.frame, direction: sam3Direction(directionSelect.value), seed_token: state.sam3.seedToken || documentState.sam3?.seed_token || "" };
         state.sam3.direction = sam3Direction(directionSelect.value); state.sam3.pendingAction = action;
         commit({ sam3Action: action });
-        return requestPreview(`sam3_${action}`, action);
+        return requestPreview(`sam3_${action}`, action, { stabilize });
     }
     async function cancelOwnPending() {
         const pending = state.pendingPreview || state.pendingQueue;

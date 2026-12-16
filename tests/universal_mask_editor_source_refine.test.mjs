@@ -181,7 +181,7 @@ refineEditor.state.frameItems.set(0, { sourceImage: { naturalWidth: 160, natural
 refineEditor.state.previews.set(0, refineEditor.state.frameItems.get(0));
 const refinementPrepare = findButton(refineEditor.root, "Загрузить кадры");
 const requestsBeforeDraft = submitted.length;
-findButton(refineEditor.root, "Выделять объект").click();
+findButton(refineEditor.root, "Рамка: обычная область (Выкл)").click();
 findButton(refineEditor.root, "Прямоугольник").click();
 refineEditor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 1, clientX: 150, clientY: 60, preventDefault() {} });
 refineEditor.canvas.dispatchEvent({ type: "pointermove", pointerId: 1, clientX: 400, clientY: 300 });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 
 import {
+    STABILIZE_DEFAULTS,
     applyContourToAlpha,
     applyErodeFromInnerDistanceField,
     applyFeatherBlur,
@@ -9,7 +10,9 @@ import {
     computeInnerSquaredDistanceField,
     computeSquaredDistanceField,
     effectiveCropExtent,
+    normalizeStabilizeSettings,
     postprocessMaskAlpha,
+    stabilizeSettingsEqual,
 } from "../web/mask_postprocess.js";
 
 // 1. Distance field & circular Grow symmetry + empty mask fast-exit
@@ -687,6 +690,306 @@ import {
     assert.equal(rControls.hidden, false);
     assert.equal(rInput.value, "14");
     assert.equal(rIn.attributes["aria-pressed"], "true");
+}
+
+// 8. Stabilize UI ("Гашение скачков"), UX cleanup ("Размер кисти", divider, refine label/hint), Undo/Redo & scoped preview apply
+{
+    assert.deepEqual(STABILIZE_DEFAULTS, { strength: 0, mode: "smooth" });
+    assert.deepEqual(normalizeStabilizeSettings({ strength: 9, mode: "ENVELOPE" }), { strength: 5, mode: "envelope" });
+    assert.deepEqual(normalizeStabilizeSettings({ strength: -3, mode: "bad" }), { strength: 0, mode: "smooth" });
+    assert.equal(stabilizeSettingsEqual({ strength: 0, mode: "smooth" }, { strength: 0, mode: "envelope" }), true);
+    assert.equal(stabilizeSettingsEqual({ strength: 2, mode: "smooth" }, { strength: 2, mode: "envelope" }), false);
+
+    const { createUniversalMaskEditor } = await import("../web/universal_mask_editor.js");
+
+    const find = (root, predicate) => {
+        if (!root) return null;
+        if (predicate(root)) return root;
+        for (const child of root.children || []) {
+            const hit = find(child, predicate);
+            if (hit) return hit;
+        }
+        return null;
+    };
+
+    const submitted = [];
+    const api = {
+        async queuePrompt(_idx, prompt) {
+            submitted.push(prompt);
+            return { prompt_id: `stab-p-${submitted.length}` };
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const app = {
+        graph: {},
+        async graphToPrompt() {
+            return {
+                output: {
+                    "1": { class_type: "LoadVideo", inputs: {} },
+                    "55": {
+                        class_type: "THSUniversalMaskEditor",
+                        inputs: {
+                            images: ["1", 0],
+                            mask_data: widgets[0].value,
+                            tracking_mode: widgets[1].value,
+                            grow: widgets[2].value,
+                            feather: widgets[3].value,
+                            start_frame: 0,
+                            end_frame: -1,
+                        },
+                    },
+                },
+            };
+        },
+    };
+    const widgets = [
+        { name: "mask_data", value: "{}", options: {} },
+        { name: "tracking_mode", value: "optical_flow" },
+        { name: "grow", value: 0, options: {} },
+        { name: "feather", value: 0, options: {} },
+        { name: "start_frame", value: 0 },
+        { name: "end_frame", value: -1 },
+        { name: "fps", value: 24 },
+    ];
+    const node = { id: 55, widgets, graph: { setDirtyCanvas() {} }, addDOMWidget(_n, _t, root) { this.root = root; } };
+    const editor = createUniversalMaskEditor(node, { app, api });
+
+    const edgesPanel = find(editor.root, (el) => el.tagName === "SECTION" && el.attributes["aria-label"] === "2. Настройки маски");
+    assert.ok(edgesPanel, "section '2. Настройки маски' exists");
+
+    // UX cleanup assertions inside section 2
+    const divider = find(edgesPanel, (el) => String(el.className || "").includes("ths-mask-tool-divider"));
+    assert.equal(divider?.textContent, "Инструмент: кисть и рамка");
+    const brushLabel = find(edgesPanel, (el) => el.tagName === "LABEL" && (el.children || []).some((c) => c.textContent === "Размер кисти"));
+    assert.ok(brushLabel, "brush control renamed to 'Размер кисти'");
+    assert.match(brushLabel.dataset?.tooltip || brushLabel.title || "", /Кисть.*Ластик/);
+    const refineBtn = find(edgesPanel, (el) => el.tagName === "BUTTON" && el.textContent.startsWith("Рамка:"));
+    assert.equal(refineBtn.textContent, "Рамка: обычная область (Выкл)");
+    const refineHint = find(edgesPanel, (el) => String(el.className || "").includes("ths-mask-refine-hint"));
+    assert.match(refineHint?.textContent || "", /Размер кисти.*Рамка.*инструментам рисования слева/);
+    refineBtn.click();
+    assert.equal(refineBtn.textContent, "Рамка: выделять объект (Вкл)");
+    assert.equal(refineBtn.attributes["aria-label"], "Рамка: выделять объект (Вкл)");
+
+    // Stabilize block assertions
+    const stabBox = find(edgesPanel, (el) => String(el.className || "").includes("ths-mask-stabilize"));
+    const stabBadge = find(stabBox, (el) => String(el.className || "").includes("ths-mask-stab-badge"));
+    const stabRange = find(stabBox, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Сила гашения скачков маски");
+    const stabVal = find(stabBox, (el) => String(el.className || "").includes("ths-mask-stab-val"));
+    const smoothBtn = find(stabBox, (el) => el.tagName === "BUTTON" && el.textContent === "Сгладить");
+    const envBtn = find(stabBox, (el) => el.tagName === "BUTTON" && el.textContent === "Без провалов");
+    const applyBtn = find(stabBox, (el) => el.tagName === "BUTTON" && el.textContent === "Применить");
+    const stabStatus = find(stabBox, (el) => String(el.className || "").includes("ths-mask-stab-status"));
+    assert.ok(stabBox && stabBadge && stabRange && stabVal && smoothBtn && envBtn && applyBtn && stabStatus);
+    assert.equal(stabBadge.textContent, "Выкл");
+    assert.equal(applyBtn.disabled, true);
+
+    // Simulate calculated server mask on optical_flow clip
+    const source = { frames: 4, width: 120, height: 120, fingerprint: "stab-ui-fp" };
+    editor.state.source = source;
+    editor.state.frameCount = 4;
+    editor.document.source = source;
+    editor.document.frames = { "0": { events: [{ type: "rect", mode: "add", x: 0.1, y: 0.1, w: 0.4, h: 0.4 }] } };
+    editor.commit();
+    await editor.applyExecuted({
+        universal_mask_meta: [{
+            source,
+            has_mask: true,
+            anchors: [0],
+            mask_postprocess: { grow: 0, feather: 0 },
+            stabilize: { strength: 0, mode: "smooth", applied: false, stats: { before: { mean_jump_pct: 40, max_jump_pct: 80 }, after: { mean_jump_pct: 40, max_jump_pct: 80 } }, elapsed_sec: 0 },
+        }],
+        universal_mask_frames: [{ frame: 0 }, { frame: 1 }, { frame: 2 }, { frame: 3 }],
+    });
+    assert.equal(applyBtn.disabled, true, "apply stays disabled while strength=0 matches server");
+
+    // Drag slider to 3 (input updates readout/badge without submitting, change submits scoped preview)
+    stabRange.value = "3";
+    stabRange.dispatchEvent({ type: "input" });
+    assert.equal(stabVal.textContent, "3");
+    assert.equal(stabBadge.textContent, "Сглаж. · 3");
+    assert.equal(applyBtn.disabled, false);
+    assert.equal(submitted.length, 0);
+
+    stabRange.dispatchEvent({ type: "change" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(submitted.length, 1, "releasing slider with computed mask auto-submits scoped stabilize preview");
+    const sentDoc = JSON.parse(widgets[0].value);
+    assert.deepEqual(sentDoc.stabilize, { strength: 3, mode: "smooth" });
+
+    // Server returns stabilized preview + metrics
+    await editor.applyExecuted({
+        prompt_id: editor.state.pendingPreview.promptId,
+        universal_mask_meta: [{
+            source,
+            has_mask: true,
+            anchors: [0],
+            mask_postprocess: { grow: 0, feather: 0, stabilize: { strength: 3, mode: "smooth" } },
+            stabilize: {
+                strength: 3,
+                mode: "smooth",
+                applied: true,
+                stats: { before: { mean_jump_pct: 40.5, max_jump_pct: 82.0 }, after: { mean_jump_pct: 4.2, max_jump_pct: 9.5 } },
+                elapsed_sec: 0.12,
+            },
+        }],
+        universal_mask_frames: [{ frame: 0 }, { frame: 1 }, { frame: 2 }, { frame: 3 }],
+    });
+    assert.match(stabStatus.textContent, /Скачки: 82% → 9\.5% \(ср\. 40\.5% → 4\.2%\) · 0\.12с/);
+
+    // Switch mode to "Без провалов" -> auto-applies & updates badge
+    envBtn.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(submitted.length, 2);
+    assert.equal(JSON.parse(widgets[0].value).stabilize.mode, "envelope");
+    assert.equal(stabBadge.textContent, "Без провалов · 3");
+    await editor.applyExecuted({
+        prompt_id: editor.state.pendingPreview.promptId,
+        universal_mask_meta: [{
+            source,
+            has_mask: true,
+            anchors: [0],
+            mask_postprocess: { grow: 0, feather: 0, stabilize: { strength: 3, mode: "envelope" } },
+            stabilize: {
+                strength: 3,
+                mode: "envelope",
+                applied: true,
+                stats: { before: { mean_jump_pct: 40.5, max_jump_pct: 82.0 }, after: { mean_jump_pct: 3.1, max_jump_pct: 6.4 } },
+                elapsed_sec: 0.08,
+            },
+        }],
+        universal_mask_frames: [{ frame: 0 }, { frame: 1 }, { frame: 2 }, { frame: 3 }],
+    });
+    assert.equal(envBtn.attributes["aria-pressed"], "true");
+    assert.equal(smoothBtn.attributes["aria-pressed"], "false");
+
+    // Undo restores previous stabilize mode without staling preview
+    const undoBtn = find(editor.root, (el) => el.tagName === "BUTTON" && el.attributes["aria-label"] === "Отменить");
+    undoBtn.click();
+    assert.equal(smoothBtn.attributes["aria-pressed"], "true");
+    assert.equal(editor.state.previewStale, false);
+
+    // Reload via onConfigure restores stabilize settings
+    const reloadNode = {
+        id: 56,
+        widgets: [
+            { name: "mask_data", value: "{}", options: {} },
+            { name: "tracking_mode", value: "static" },
+            { name: "grow", value: 0 },
+            { name: "feather", value: 0 },
+            { name: "start_frame", value: 0 },
+            { name: "end_frame", value: -1 },
+        ],
+        graph: { setDirtyCanvas() {} },
+        addDOMWidget(_n, _t, root) { this.root = root; },
+        onConfigure(cfg) { this.widgets[0].value = cfg.widgets_values[0]; },
+    };
+    const edReload = createUniversalMaskEditor(reloadNode, { app: null, api: null });
+    reloadNode.onConfigure({
+        widgets_values: [JSON.stringify({ version: 1, tracking_mode: "static", stabilize: { strength: 4, mode: "envelope" }, frames: {} })],
+    });
+    const rRange = find(edReload.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Сила гашения скачков маски");
+    const rEnv = find(edReload.root, (el) => el.tagName === "BUTTON" && el.textContent === "Без провалов");
+    const rBadge = find(edReload.root, (el) => String(el.className || "").includes("ths-mask-stab-badge"));
+    assert.equal(rRange.value, "4");
+    assert.equal(rEnv.attributes["aria-pressed"], "true");
+    assert.equal(rBadge.textContent, "Без провалов · 4");
+
+    // SAM3 tracked mode: stabilize slider & Применить submit tracked SAM3 preview and allow reverting to 0
+    const samSubmitted = [];
+    const samApi = {
+        async queuePrompt(_idx, prompt) {
+            samSubmitted.push(prompt);
+            return { prompt_id: `sam-stab-${samSubmitted.length}` };
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    };
+    const samWidgets = [
+        {
+            name: "mask_data",
+            value: JSON.stringify({
+                version: 1,
+                source: { frames: 3, width: 120, height: 120, fingerprint: "sam-stab-fp" },
+                tracking_mode: "sam3",
+                sam3: { action: "track", frame: 0, direction: "both", seed_token: "tok-s", prompt: { frame: 0, points: [[0.5, 0.5]], labels: [1] } },
+                frames: {},
+            }),
+            options: {},
+        },
+        { name: "tracking_mode", value: "sam3" },
+        { name: "grow", value: 0 },
+        { name: "feather", value: 0 },
+        { name: "start_frame", value: 0 },
+        { name: "end_frame", value: -1 },
+    ];
+    const samApp = {
+        graph: {},
+        async graphToPrompt() {
+            return {
+                output: {
+                    "1": { class_type: "LoadVideo", inputs: {} },
+                    "57": {
+                        class_type: "THSUniversalMaskEditor",
+                        inputs: {
+                            images: ["1", 0],
+                            mask_data: samWidgets[0].value,
+                            tracking_mode: samWidgets[1].value,
+                            grow: 0,
+                            feather: 0,
+                            start_frame: 0,
+                            end_frame: -1,
+                        },
+                    },
+                },
+            };
+        },
+    };
+    const samNode = { id: 57, widgets: samWidgets, graph: { setDirtyCanvas() {} }, addDOMWidget(_n, _t, root) { this.root = root; } };
+    const samEd = createUniversalMaskEditor(samNode, { app: samApp, api: samApi });
+    await samEd.applyExecuted({
+        universal_mask_meta: [{
+            source: { frames: 3, width: 120, height: 120, fingerprint: "sam-stab-fp" },
+            has_mask: true,
+            mask_postprocess: { grow: 0, feather: 0 },
+            sam3: { frame_ready: true, track_ready: true, frame: 0, seed_token: "tok-s", direction: "both", computed_frames: [0, 1, 2] },
+            stabilize: { strength: 0, mode: "smooth", applied: false, stats: { before: { mean_jump_pct: 12, max_jump_pct: 25 }, after: { mean_jump_pct: 12, max_jump_pct: 25 } }, elapsed_sec: 0 },
+        }],
+        universal_mask_frames: [{ frame: 0 }, { frame: 1 }, { frame: 2 }],
+    });
+    const samRange = find(samEd.root, (el) => el.tagName === "INPUT" && el.attributes["aria-label"] === "Сила гашения скачков маски");
+    const samApply = find(samEd.root, (el) => el.tagName === "BUTTON" && el.textContent === "Применить");
+    const samStabStatus = find(samEd.root, (el) => String(el.className || "").includes("ths-mask-stab-status"));
+    samRange.value = "2";
+    samRange.dispatchEvent({ type: "input" });
+    samApply.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(samSubmitted.length, 1);
+    const samPayload = JSON.parse(samSubmitted[0].output["57"].inputs.mask_data);
+    assert.equal(samPayload.sam3.action, "track");
+    assert.deepEqual(samPayload.stabilize, { strength: 2, mode: "smooth" });
+    await samEd.applyExecuted({
+        prompt_id: samEd.state.pendingPreview.promptId,
+        universal_mask_meta: [{
+            source: { frames: 3, width: 120, height: 120, fingerprint: "sam-stab-fp" },
+            has_mask: true,
+            mask_postprocess: { grow: 0, feather: 0, stabilize: { strength: 2, mode: "smooth" } },
+            sam3: { frame_ready: true, track_ready: true, frame: 0, seed_token: "tok-s", direction: "both", computed_frames: [0, 1, 2] },
+            stabilize: { strength: 2, mode: "smooth", applied: true, stats: { before: { mean_jump_pct: 12, max_jump_pct: 25 }, after: { mean_jump_pct: 3.5, max_jump_pct: 7.0 } }, elapsed_sec: 0.05 },
+        }],
+        universal_mask_frames: [{ frame: 0 }, { frame: 1 }, { frame: 2 }],
+    });
+    assert.match(samStabStatus.textContent, /Скачки: 25% → 7% \(ср\. 12% → 3\.5%\) · 0\.05с/);
+
+    // Revert strength back to 0 and apply
+    samRange.value = "0";
+    samRange.dispatchEvent({ type: "input" });
+    assert.equal(samApply.disabled, false, "apply is enabled when reverting active stabilization back to 0");
+    samRange.dispatchEvent({ type: "change" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(samSubmitted.length, 2);
+    assert.deepEqual(JSON.parse(samWidgets[0].value).stabilize, { strength: 0, mode: "smooth" });
 }
 
 console.log("mask_postprocess: PASS");

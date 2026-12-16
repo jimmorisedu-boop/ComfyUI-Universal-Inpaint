@@ -3,6 +3,7 @@
 // mask_core.postprocess_mask() in O(W * H) time.
 
 export const CONTOUR_DEFAULTS = Object.freeze({ enabled: false, width: 8, side: "both" });
+export const STABILIZE_DEFAULTS = Object.freeze({ strength: 0, mode: "smooth" });
 
 export function normalizeContourSettings(raw) {
     const widthNum = Number(raw?.width);
@@ -20,6 +21,23 @@ export function contourSettingsEqual(a, b) {
     const nb = normalizeContourSettings(b);
     if (!na.enabled && !nb.enabled) return true;
     return na.enabled === nb.enabled && na.width === nb.width && na.side === nb.side;
+}
+
+export function normalizeStabilizeSettings(raw) {
+    const strengthNum = Number(raw?.strength);
+    const strength = Number.isFinite(strengthNum)
+        ? Math.max(0, Math.min(5, Math.round(strengthNum)))
+        : STABILIZE_DEFAULTS.strength;
+    const modeRaw = typeof raw?.mode === "string" ? raw.mode.trim().toLowerCase() : "";
+    const mode = modeRaw === "envelope" ? "envelope" : STABILIZE_DEFAULTS.mode;
+    return { strength, mode };
+}
+
+export function stabilizeSettingsEqual(a, b) {
+    const na = normalizeStabilizeSettings(a);
+    const nb = normalizeStabilizeSettings(b);
+    if (na.strength === 0 && nb.strength === 0) return true;
+    return na.strength === nb.strength && na.mode === nb.mode;
 }
 
 function edt1d(f, n, d, v, z) {

@@ -216,7 +216,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     editor.destroy();
 }
 
-// 2. SAM3 mode allows toggling "Выделять объект" OFF to draw a plain geometric rect overlay.
+// 2. SAM3 mode allows toggling "Рамка: выделять объект (Вкл)" OFF to draw a plain geometric rect overlay.
 {
     const { editor } = createEditor("sam3");
     const source = { frames: 2, width: 640, height: 360, fingerprint: "clip-plain-rect" };
@@ -228,8 +228,8 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     editor.state.previews.set(0, { sourceImage: srcImg });
     editor.setFrame(0, { load: false });
 
-    const refineBtn = findButton(editor.root, "Выделять объект");
-    assert.notEqual(refineBtn.style.display, "none", "Выделять объект is accessible in SAM3 mode");
+    const refineBtn = findButton(editor.root, "Рамка: выделять объект (Вкл)");
+    assert.notEqual(refineBtn.style.display, "none", "Рамка: выделять объект (Вкл) is accessible in SAM3 mode");
     refineBtn.click(); // turns OFF object segmentation
     findButton(editor.root, "Прямоугольник").click();
     editor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 2, clientX: 64, clientY: 36, preventDefault() {} });
@@ -396,7 +396,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     editor.state.previews.set(0, { sourceImage: srcImg });
     editor.setFrame(0, { load: false });
 
-    findButton(editor.root, "Выделять объект").click();
+    findButton(editor.root, "Рамка: обычная область (Выкл)").click();
     editor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 1, clientX: 50, clientY: 50, preventDefault() {} });
     editor.canvas.dispatchEvent({ type: "pointermove", pointerId: 1, clientX: 150, clientY: 150 });
     editor.canvas.dispatchEvent({ type: "pointerup", button: 0, pointerId: 1, clientX: 150, clientY: 150 });
@@ -505,7 +505,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
     // Plain rect on frame 0
     editor.setFrame(0, { load: false });
-    findButton(editor.root, "Выделять объект").click();
+    findButton(editor.root, "Рамка: выделять объект (Вкл)").click();
     findButton(editor.root, "Прямоугольник").click();
     editor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 1, clientX: 40, clientY: 40, preventDefault() {} });
     editor.canvas.dispatchEvent({ type: "pointermove", pointerId: 1, clientX: 160, clientY: 140 });
@@ -554,7 +554,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     editor.state.previews.set(0, { sourceImage: srcImg, maskImage: propImg });
     editor.state.previews.set(2, { sourceImage: srcImg, maskImage: propImg, editBaseImage: propImg });
     editor.setFrame(2, { load: false });
-    findButton(editor.root, "Выделять объект").click();
+    findButton(editor.root, "Рамка: обычная область (Выкл)").click();
     findButton(editor.root, "Прямоугольник").click();
     editor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 2, clientX: 100, clientY: 100, preventDefault() {} });
     editor.canvas.dispatchEvent({ type: "pointermove", pointerId: 2, clientX: 200, clientY: 200 });

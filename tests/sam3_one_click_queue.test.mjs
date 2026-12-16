@@ -215,7 +215,7 @@ function seedFrames(editor, source, count = 3) {
     editor.root.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {}, stopPropagation() {} });
     assert.match(editor.status.textContent, /учтутся и перетрекнутся/);
 
-    button(editor.root, "Выделять объект").click(); // turn OFF object refinement -> plain rect
+    button(editor.root, "Рамка: выделять объект (Вкл)").click(); // turn OFF object refinement -> plain rect
     button(editor.root, "Прямоугольник").click();
     editor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 7, clientX: 40, clientY: 40, preventDefault() {} });
     editor.canvas.dispatchEvent({ type: "pointermove", pointerId: 7, clientX: 120, clientY: 110 });

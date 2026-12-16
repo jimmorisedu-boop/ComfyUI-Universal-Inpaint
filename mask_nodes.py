@@ -233,13 +233,23 @@ def _blocked_source_response(
     }
 
 
-def _applied_postprocess(grow: Any, feather: Any, contour_cfg: dict[str, Any] | None) -> dict[str, Any]:
+def _applied_postprocess(
+    grow: Any,
+    feather: Any,
+    contour_cfg: dict[str, Any] | None,
+    stabilize_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     settings: dict[str, Any] = {
         "grow": int(max(0, min(256, int(grow)))),
         "feather": int(max(0, min(256, int(feather)))),
     }
     if contour_cfg and contour_cfg.get("enabled"):
         settings["contour"] = dict(contour_cfg)
+    if stabilize_cfg and int(stabilize_cfg.get("strength", 0)) > 0:
+        settings["stabilize"] = {
+            "strength": int(stabilize_cfg["strength"]),
+            "mode": str(stabilize_cfg.get("mode", "smooth")),
+        }
     return settings
 
 
@@ -542,6 +552,16 @@ def _sam3_frame_preview(source, document, *, fingerprint, fps, grow, feather, st
         "mask_postprocess": applied_postprocess,
         "crop_plan": crop_plan,
     }
+    stab_cfg = parsed.get("stabilize")
+    if isinstance(stab_cfg, dict):
+        zero_stats = {"mean_jump_pct": 0.0, "max_jump_pct": 0.0}
+        meta["stabilize"] = {
+            "strength": int(stab_cfg.get("strength", 0)),
+            "mode": str(stab_cfg.get("mode", "smooth")),
+            "applied": False,
+            "stats": {"before": zero_stats, "after": zero_stats},
+            "elapsed_sec": 0.0,
+        }
     if layers_preview_meta:
         meta["layers"] = layers_preview_meta
         meta["active_layer_id"] = str(parsed.get("active_layer_id") or layers_preview_meta[0]["id"])
@@ -769,7 +789,7 @@ class THSUniversalMaskEditor:
                     fingerprint=fingerprint,
                 )
             )
-            mask, parsed, anchors, edit_bases, sam3_meta, raw_mask, layers_meta, layer_masks, layer_edit_bases = build_mask_sequence(
+            mask, parsed, anchors, edit_bases, sam3_meta, raw_mask, layers_meta, layer_masks, layer_edit_bases, stabilize_meta = build_mask_sequence(
                 source,
                 effective_mask_data,
                 tracking_mode=tracking_mode,
@@ -784,6 +804,7 @@ class THSUniversalMaskEditor:
                 return_layers_meta=True,
                 return_layer_masks=True,
                 return_layer_edit_bases=True,
+                return_stabilize_meta=True,
             )
         except (MaskSourceMismatch, MaskRefinementError, SAM3VideoError) as exc:
             if editor_frame_preview and not isinstance(exc, MaskSourceMismatch):
@@ -840,7 +861,7 @@ class THSUniversalMaskEditor:
         preview = _preview_tensor(source, mask) if preview_output else _execution_blocker(None)
         extent = mask_extent(mask)
         raw_extent = mask_extent(raw_mask)
-        applied_postprocess = _applied_postprocess(grow, feather, parsed.get("contour"))
+        applied_postprocess = _applied_postprocess(grow, feather, parsed.get("contour"), parsed.get("stabilize"))
         crop_plan = plan_crop_window(mask.shape, extent, parsed.get("crop"))
         crop_x, crop_y, crop_r, crop_b = crop_plan["box"]
         meta = {
@@ -868,6 +889,7 @@ class THSUniversalMaskEditor:
             "crop_extent": extent,
             "raw_crop_extent": raw_extent,
             "mask_postprocess": applied_postprocess,
+            "stabilize": stabilize_meta,
             "crop_plan": crop_plan,
         }
         if layers_meta:

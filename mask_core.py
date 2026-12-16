@@ -38,6 +38,7 @@ import math
 import re
 import shutil
 import threading
+import time
 import uuid
 import zlib
 from collections import OrderedDict
@@ -51,6 +52,17 @@ try:  # OpenCV is present in the Comfy environment, but keep import optional.
     import cv2  # type: ignore
 except Exception:  # pragma: no cover - exercised on minimal CPU installs
     cv2 = None
+
+try:  # SciPy speeds up 1D temporal SDF filtering when present; numpy fallback exists.
+    from scipy.ndimage import (  # type: ignore
+        gaussian_filter1d as _scipy_gaussian_filter1d,
+        maximum_filter1d as _scipy_maximum_filter1d,
+        median_filter as _scipy_median_filter,
+    )
+except Exception:  # pragma: no cover - exercised on minimal CPU installs
+    _scipy_gaussian_filter1d = None
+    _scipy_maximum_filter1d = None
+    _scipy_median_filter = None
 
 
 MAX_FRAMES = 4096
@@ -424,6 +436,23 @@ def normalize_contour_settings(raw: Any) -> dict[str, Any] | None:
     if side not in {"outside", "inside", "both"}:
         raise MaskDataError("mask_data.contour.side must be outside, inside, or both")
     return {"enabled": enabled, "width": width, "side": side}
+
+
+def normalize_stabilize_settings(raw: Any) -> dict[str, Any] | None:
+    """Validate optional temporal mask stabilization settings from mask_data['stabilize']."""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise MaskDataError("mask_data.stabilize must be an object")
+    strength = _crop_int(raw.get("strength", 0), "mask_data.stabilize.strength", minimum=0, maximum=5)
+    raw_mode = raw.get("mode", "smooth")
+    if not isinstance(raw_mode, str):
+        raise MaskDataError("mask_data.stabilize.mode must be 'smooth' or 'envelope'")
+    mode = raw_mode.strip().lower()
+    if mode not in {"smooth", "envelope"}:
+        raise MaskDataError("mask_data.stabilize.mode must be 'smooth' or 'envelope'")
+    return {"strength": strength, "mode": mode}
 
 
 def mask_extent(mask: np.ndarray) -> dict[str, Any] | None:
@@ -2174,6 +2203,9 @@ def parse_mask_data(value: Any, frame_count: int | None = None, *, width: int | 
     contour = normalize_contour_settings(raw.get("contour"))
     if contour is not None:
         result["contour"] = contour
+    stabilize = normalize_stabilize_settings(raw.get("stabilize"))
+    if stabilize is not None:
+        result["stabilize"] = stabilize
     return result
 
 
@@ -2671,6 +2703,203 @@ def postprocess_mask(
     return np.clip(result, 0.0, 1.0, out=result)
 
 
+_STABILIZE_MAX_SDF_SIDE = 512
+_STABILIZE_SDF_CLAMP = 64.0
+_STABILIZE_MED_WIN = (0, 3, 3, 5, 5, 7)
+_STABILIZE_SIGMA_T = (0.0, 0.60, 1.00, 1.45, 2.05, 2.80)
+_STABILIZE_ENV_WIN = (0, 3, 3, 5, 7, 9)
+
+
+def compute_mask_jitter_metrics(masks: np.ndarray) -> dict[str, float]:
+    """Compute mean and max frame-to-frame jitter relative to foreground area (%)."""
+
+    arr = np.asarray(masks, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] < 2:
+        return {"mean_jump_pct": 0.0, "max_jump_pct": 0.0}
+    count = int(arr.shape[0])
+    area_sum = 0.0
+    prev = np.clip(np.nan_to_num(arr[0], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    area_sum += float(prev.sum(dtype=np.float64))
+    diffs: list[float] = []
+    for idx in range(1, count):
+        cur = np.clip(np.nan_to_num(arr[idx], nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        area_sum += float(cur.sum(dtype=np.float64))
+        if cv2 is not None:
+            diff_val = float(cv2.absdiff(cur, prev).sum())
+        else:
+            diff_val = float(np.abs(cur - prev).sum(dtype=np.float64))
+        diffs.append(diff_val)
+        prev = cur
+    mean_area = area_sum / float(count)
+    if mean_area <= 1e-6:
+        return {"mean_jump_pct": 0.0, "max_jump_pct": 0.0}
+    pcts = [(d / mean_area) * 100.0 for d in diffs]
+    return {
+        "mean_jump_pct": round(float(np.mean(pcts)), 2),
+        "max_jump_pct": round(float(np.max(pcts)), 2),
+    }
+
+
+def _estimate_stabilize_half_width(masks: np.ndarray, feather_px: float | None) -> float:
+    if feather_px is not None:
+        try:
+            f_val = float(feather_px)
+            if math.isfinite(f_val) and f_val > 0.0:
+                return max(0.75, f_val * 0.5)
+        except (TypeError, ValueError):
+            pass
+
+    step = max(1, masks.shape[0] // 8)
+    samples = masks[::step]
+    fg_frac = float(np.mean((samples > 0.08) & (samples < 0.92)))
+    if fg_frac <= 1e-5:
+        return 0.75
+    edges = np.sum((samples > 0.08) & (samples < 0.92), axis=(1, 2))
+    bin_mask = (samples >= 0.5).astype(np.uint8)
+    perims: list[float] = []
+    for idx in range(bin_mask.shape[0]):
+        if cv2 is not None:
+            contours, _ = cv2.findContours(bin_mask[idx], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            p = sum(cv2.arcLength(c, True) for c in contours)
+        else:
+            b = bin_mask[idx]
+            p = float(np.abs(np.diff(b.astype(np.int8), axis=0)).sum() + np.abs(np.diff(b.astype(np.int8), axis=1)).sum())
+        if p > 1.0:
+            perims.append(float(edges[idx]) / float(p))
+    if not perims:
+        return 0.75
+    est_width = float(np.median(perims))
+    return max(0.75, min(64.0, est_width * 0.5))
+
+
+def _frame_sdf(binary_u8: np.ndarray) -> np.ndarray:
+    fg_count = int(np.count_nonzero(binary_u8))
+    total = binary_u8.size
+    if fg_count == 0:
+        return np.full(binary_u8.shape, -_STABILIZE_SDF_CLAMP, dtype=np.float32)
+    if fg_count == total:
+        return np.full(binary_u8.shape, _STABILIZE_SDF_CLAMP, dtype=np.float32)
+    if cv2 is not None:
+        dist_in = cv2.distanceTransform(binary_u8, cv2.DIST_L2, 5)
+        dist_out = cv2.distanceTransform((1 - binary_u8).astype(np.uint8), cv2.DIST_L2, 5)
+        sdf = dist_in - dist_out
+    else:
+        fg = binary_u8 > 0
+        dist_in = _distance_outside(~fg)
+        dist_out = _distance_outside(fg)
+        sdf = dist_in - dist_out
+    return np.clip(sdf, -_STABILIZE_SDF_CLAMP, _STABILIZE_SDF_CLAMP).astype(np.float32)
+
+
+def _temporal_median(sdfs: np.ndarray, size: int) -> np.ndarray:
+    if size <= 1 or sdfs.shape[0] < 2:
+        return sdfs
+    if _scipy_median_filter is not None:
+        return _scipy_median_filter(sdfs, size=(size, 1, 1), mode="nearest")
+    t_cnt = int(sdfs.shape[0])
+    pad_lo = (size - 1) // 2
+    pad_hi = size - 1 - pad_lo
+    padded = np.pad(sdfs, ((pad_lo, pad_hi), (0, 0), (0, 0)), mode="edge")
+    stacked = np.stack([padded[i : i + t_cnt] for i in range(size)], axis=0)
+    return np.median(stacked, axis=0).astype(np.float32)
+
+
+def _temporal_max(sdfs: np.ndarray, size: int) -> np.ndarray:
+    if size <= 1 or sdfs.shape[0] < 2:
+        return sdfs
+    if _scipy_maximum_filter1d is not None:
+        return _scipy_maximum_filter1d(sdfs, size=size, axis=0, mode="nearest")
+    t_cnt = int(sdfs.shape[0])
+    pad_lo = (size - 1) // 2
+    pad_hi = size - 1 - pad_lo
+    padded = np.pad(sdfs, ((pad_lo, pad_hi), (0, 0), (0, 0)), mode="edge")
+    return np.maximum.reduce([padded[i : i + t_cnt] for i in range(size)]).astype(np.float32, copy=False)
+
+
+def _temporal_gaussian(sdfs: np.ndarray, sigma: float) -> np.ndarray:
+    if sigma <= 0.0 or sdfs.shape[0] < 2:
+        return sdfs
+    if _scipy_gaussian_filter1d is not None:
+        return _scipy_gaussian_filter1d(sdfs, sigma=float(sigma), axis=0, mode="nearest")
+    t_cnt = int(sdfs.shape[0])
+    radius = int(4.0 * float(sigma) + 0.5)
+    if radius < 1:
+        return sdfs
+    xs = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (xs / float(sigma)) ** 2)
+    kernel /= kernel.sum()
+    padded = np.pad(sdfs, ((radius, radius), (0, 0), (0, 0)), mode="edge")
+    out = np.zeros_like(sdfs, dtype=np.float32)
+    for k, weight in enumerate(kernel):
+        out += float(weight) * padded[k : k + t_cnt]
+    return out
+
+
+def stabilize_mask_sequence(
+    masks: np.ndarray,
+    strength: int = 0,
+    mode: str = "smooth",
+    feather_px: float | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Temporally stabilize a ``TxHxW`` mask sequence via 2D-SDF temporal filtering."""
+
+    arr = np.asarray(masks, dtype=np.float32)
+    if arr.ndim != 3:
+        raise MaskDataError("mask must have shape T x H x W")
+    arr = np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+    try:
+        s_lvl = int(round(float(strength))) if not isinstance(strength, bool) else 0
+    except (TypeError, ValueError):
+        s_lvl = 0
+    s_lvl = max(0, min(5, s_lvl))
+    s_mode = str(mode or "smooth").strip().lower()
+    if s_mode not in {"smooth", "envelope"}:
+        raise MaskDataError("stabilize mode must be 'smooth' or 'envelope'")
+
+    before = compute_mask_jitter_metrics(arr)
+    if s_lvl <= 0 or arr.shape[0] < 2:
+        return arr.copy(), {"before": before, "after": before}
+
+    t_cnt, h, w = map(int, arr.shape)
+    max_side = max(h, w)
+    scale = min(1.0, float(_STABILIZE_MAX_SDF_SIDE) / float(max(1, max_side)))
+    sw = max(2, int(round(w * scale)))
+    sh = max(2, int(round(h * scale)))
+
+    sdfs = np.empty((t_cnt, sh, sw), dtype=np.float32)
+    for idx in range(t_cnt):
+        frame = arr[idx]
+        if sw != w or sh != h:
+            if cv2 is not None:
+                frame = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
+            else:
+                frame = _resize_hw_raw(frame, sh, sw, method="area")
+        bin_u8 = (frame >= 0.5).astype(np.uint8)
+        sdfs[idx] = _frame_sdf(bin_u8)
+
+    if s_mode == "envelope":
+        filtered = _temporal_max(sdfs, _STABILIZE_ENV_WIN[s_lvl])
+    else:
+        filtered = _temporal_median(sdfs, _STABILIZE_MED_WIN[s_lvl])
+    filtered = _temporal_gaussian(filtered, _STABILIZE_SIGMA_T[s_lvl])
+
+    inv_scale = float(w) / float(sw)
+    half_w = _estimate_stabilize_half_width(arr, feather_px)
+
+    out = np.empty((t_cnt, h, w), dtype=np.float32)
+    for idx in range(t_cnt):
+        f_sdf = filtered[idx]
+        if sw != w or sh != h:
+            if cv2 is not None:
+                f_sdf = cv2.resize(f_sdf, (w, h), interpolation=cv2.INTER_LINEAR) * inv_scale
+            else:
+                f_sdf = _resize_hw_raw(f_sdf, h, w, method="bilinear") * inv_scale
+        out[idx] = np.clip(0.5 + f_sdf / (2.0 * half_w), 0.0, 1.0)
+
+    after = compute_mask_jitter_metrics(out)
+    return out, {"before": before, "after": after}
+
+
 def _frame_inherits(bucket: Mapping[str, Any]) -> bool:
     """Return the canonical per-frame inherit flag.
 
@@ -2837,7 +3066,7 @@ def _raw_tracking_cache_key(
 
     # Include function identities so a test/runtime hot-patch of the tracking
     # implementation cannot reuse a result produced by a different engine.
-    cache_doc = {k: v for k, v in parsed.items() if k not in {"crop", "contour"}}
+    cache_doc = {k: v for k, v in parsed.items() if k not in {"crop", "contour", "stabilize"}}
     document_key = json.dumps(cache_doc, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
     return (
         "ths-raw-tracking-v1",
@@ -3130,7 +3359,8 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
                         return_raw_mask: bool = False,
                         return_layers_meta: bool = False,
                         return_layer_masks: bool = False,
-                        return_layer_edit_bases: bool = False) -> tuple:
+                        return_layer_edit_bases: bool = False,
+                        return_stabilize_meta: bool = False) -> tuple:
     """Build a safe ``TxHxW`` mask and return ``(mask, canonical_doc, anchors)``.
 
     Empty or malformed edits never become a full-frame mask: malformed input
@@ -3231,6 +3461,34 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
         )
 
     mask = postprocess_mask(raw_mask, grow=grow, feather=feather, contour=parsed.get("contour"))
+    stabilize_cfg = parsed.get("stabilize")
+    s_lvl = int(stabilize_cfg.get("strength", 0)) if isinstance(stabilize_cfg, Mapping) else 0
+    s_mode = str(stabilize_cfg.get("mode", "smooth")) if isinstance(stabilize_cfg, Mapping) else "smooth"
+    stabilize_meta: dict[str, Any] = {}
+    if s_lvl > 0 and count >= 2:
+        t_stab0 = time.perf_counter()
+        mask, stab_stats = stabilize_mask_sequence(
+            mask,
+            strength=s_lvl,
+            mode=s_mode,
+            feather_px=float(feather),
+        )
+        stabilize_meta = {
+            "strength": s_lvl,
+            "mode": s_mode,
+            "applied": True,
+            "stats": stab_stats,
+            "elapsed_sec": round(time.perf_counter() - t_stab0, 3),
+        }
+    elif return_stabilize_meta:
+        before_stats = compute_mask_jitter_metrics(mask) if count >= 2 else {"mean_jump_pct": 0.0, "max_jump_pct": 0.0}
+        stabilize_meta = {
+            "strength": s_lvl,
+            "mode": s_mode,
+            "applied": False,
+            "stats": {"before": before_stats, "after": before_stats},
+            "elapsed_sec": 0.0,
+        }
     # Tracking already preserves the painted anchors. Apply edge controls to
     # every frame, including anchors, so keyframes cannot produce hard-edge pops.
     outputs: list[Any] = [mask, parsed, anchors]
@@ -3246,6 +3504,8 @@ def build_mask_sequence(images: np.ndarray, mask_data: Any = "{}", *, tracking_m
         outputs.append(layer_masks)
     if return_layer_edit_bases:
         outputs.append(layer_edit_bases)
+    if return_stabilize_meta:
+        outputs.append(stabilize_meta)
     return tuple(outputs)
 
 
@@ -3749,10 +4009,11 @@ __all__ = [
     "MAX_RAW_TRACKING_CACHE_ENTRIES", "MAX_RAW_TRACKING_CACHE_BYTES",
     "MAX_RAW_TRACKING_CACHE_ITEM_BYTES", "MAX_RAW_TRACKING_CACHE_SOURCE_BYTES",
     "MaskDataError", "MaskSourceMismatch", "MaskRefinementError",
-    "frame_fingerprint", "optical_flow_available", "normalize_crop_settings", "normalize_contour_settings", "mask_extent", "plan_crop_window",
+    "frame_fingerprint", "optical_flow_available", "normalize_crop_settings", "normalize_contour_settings", "normalize_stabilize_settings", "mask_extent", "plan_crop_window",
     "parse_crop_info", "restore_crop_window", "align_and_composite_anchor",
     "parse_mask_data", "canonical_mask_data", "canonicalize_mask_data",
     "rasterize_events", "refine_rectangle", "propagate_masks", "postprocess_mask",
+    "compute_mask_jitter_metrics", "stabilize_mask_sequence",
     "derive_edit_base_sequence", "build_mask_sequence", "encode_preview_assets", "cache_preview_assets",
     "cache_compare_preview_assets", "clear_raw_tracking_cache", "raw_tracking_cache_info",
 ]

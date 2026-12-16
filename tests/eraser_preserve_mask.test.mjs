@@ -324,7 +324,7 @@ function clickCanvas(editor, x = 520, y = 280, pointerId = 10) {
     editor.state.previews.set(0, { sourceImage: src0 });
     editor.setFrame(0, { load: false });
 
-    findButton(editor.root, "Выделять объект").click();
+    findButton(editor.root, "Рамка: обычная область (Выкл)").click();
     editor.canvas.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 50, clientX: 80, clientY: 60, preventDefault() {} });
     editor.canvas.dispatchEvent({ type: "pointermove", pointerId: 50, clientX: 240, clientY: 220 });
     editor.canvas.dispatchEvent({ type: "pointerup", button: 0, pointerId: 50, clientX: 240, clientY: 220 });

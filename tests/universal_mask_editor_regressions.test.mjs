@@ -285,7 +285,7 @@ assert.match(configuredEditor.status.textContent, /GrabCut/);
 
 // Switching refinement off is a saved preference, even if earlier events used
 // GrabCut. Reopening must preserve those masks without enabling new refinement.
-const configuredRefine = find(configuredEditor.root, (item) => item.tagName === "BUTTON" && item.textContent === "Выделять объект");
+const configuredRefine = find(configuredEditor.root, (item) => item.tagName === "BUTTON" && item.textContent === "Рамка: выделять объект (Вкл)");
 configuredRefine.click();
 assert.equal(configuredNode.properties.__thsRefineEnabled, false);
 const refinedBeforeReload = configuredWidgets[0].value;
